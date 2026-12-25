@@ -6,7 +6,7 @@ const makeSet=(entries,offset)=>entries.map(([name,rarity],i)=>({id:offset+i+1,n
 const baseCards=makeSet(firstSet,0),extraCards=makeSet(secondSet,24);
 const familyRarities=['Common','Uncommon','Rare','Epic','Legendary'];
 const familyWeights={Common:35,Uncommon:30,Rare:20,Epic:12,Legendary:3};
-const familyFresh=()=>({tokens:1,copies:{},legendaryMisses:0,forcedNext:null,expandedUnlocked:false,expandedMisses:0,expandedForced:null});
+const familyFresh=()=>({tokens:1,copies:{},legendaryMisses:0,forcedNext:null,expandedUnlocked:false,expandedPurchased:false,expandedMisses:0,expandedForced:null});
 const familyCopies=(s,c)=>s.copies[c.id]||0;
 function familyClean(value,legacy=false){
   if(!value||!Number.isSafeInteger(value.tokens)||value.tokens<0||!value.copies||typeof value.copies!=='object'||Array.isArray(value.copies))return null;
@@ -22,7 +22,9 @@ function familyClean(value,legacy=false){
     if(cards.some(c=>c.id===value[forced]&&familyCopies(s,c)<3))s[forced]=value[forced];
   }
   restore(baseCards,'legendaryMisses','forcedNext');
-  if(s.expandedUnlocked)restore(extraCards,'expandedMisses','expandedForced');
+  // Old saves used expandedUnlocked exclusively for a paid unlock.
+  s.expandedPurchased=!legacy && (typeof value.expandedPurchased==='boolean'?value.expandedPurchased:s.expandedUnlocked);
+  if(!legacy)restore(extraCards,'expandedMisses','expandedForced');
   return s;
 }
 function familyRandom(){const a=new Uint32Array(1);crypto.getRandomValues(a);return a[0]/4294967296}
@@ -40,15 +42,21 @@ function familyApply(s,action,initialized,random=familyRandom){
   const pack=action.pack===undefined?'stuffed':action.pack;
   if(pack!=='stuffed'&&pack!=='expanded')return {error:'Unknown pack.',status:400};
   const expanded=pack==='expanded';
-  if(expanded&&!s.expandedUnlocked)return {error:'Unlock Stuffed Expanded first.',status:409};
+  if(expanded&&action.action==='open'&&!s.expandedUnlocked)return {error:'Unlock Stuffed Expanded first.',status:409};
   const cards=expanded?extraCards:baseCards;
   const forced=expanded?'expandedForced':'forcedNext',misses=expanded?'expandedMisses':'legendaryMisses';
   switch(action.action){
+    case 'setExpandedAccess':{
+      if(!expanded||typeof action.active!=='boolean')return {error:'Invalid Expanded access setting.',status:400};
+      s.expandedUnlocked=action.active;
+      break;
+    }
     case 'unlockExpanded':{
-      if(s.expandedUnlocked)return {error:'Stuffed Expanded is already unlocked.',status:409};
+      if(s.expandedUnlocked||s.expandedPurchased)return {error:'Stuffed Expanded is already unlocked.',status:409};
       if(!baseCards.every(c=>familyCopies(s,c)>0))return {error:'Collect all 24 Stuffed Pack cards first.',status:409};
       if(s.tokens<unlockPrice)return {error:'You need 20 tokens to unlock Stuffed Expanded.',status:409};
       s.tokens-=unlockPrice;
+      s.expandedPurchased=true;
       s.expandedUnlocked=true;
       break;
     }
@@ -404,8 +412,35 @@ main>section.tab-enter{animation-duration:.16s}
 .packChoices button{flex:1;min-width:0;background:transparent;color:#bfb3d6;line-height:1.25;font-size:15px;min-height:50px;padding:8px}
 .packChoices button[aria-pressed=true]{color:white;background:#49356e;box-shadow:inset 0 -2px #c6afff;border-radius:12px}
 .packChoices small{display:block;font-size:12px;margin-top:3px;color:#d5c8ed}
-#demoGroup{margin:22px 0 12px}
-#demoPack{width:100%;min-height:46px}
+#grownup{max-width:760px;margin:auto}
+#grownup button,#grownup select{touch-action:manipulation;min-height:46px;font-size:14px}
+#grownup .actions{margin:0}
+#grownup .demoTop .row{margin-top:12px}
+.demoAccess,.demoPart{border-top:1px solid #483c63;padding-top:20px;margin-top:20px}
+.demoAccess{display:flex;justify-content:space-between;align-items:center;gap:12px}
+#accessTitle{font-size:19px;line-height:1.2}
+.accessState{margin:5px 0 0;font-size:14px;color:#c7bada}
+.accessState[data-active=true]{color:#91eabc}
+#toggleExpanded,#queueForce{background:#ffda78;color:#241b35}
+#toggleExpanded[aria-pressed=true]{background:#49356e;color:white}
+#demoGroup{margin:14px 0}
+#demoGroup button{line-height:1.35;min-height:66px}
+#demoGroup small{font-weight:600}
+.demoTools .actions button{flex:1 1 auto}
+#reset{color:#ffcece;border:1px solid #874c64;background:#452439}
+#grownup .note{margin:10px 0 0;font-size:14px;color:#c6bddb}
+#toast:empty,#packToast:empty,#removeStatus:empty{display:none}
+#packToast{color:#ffdf80;margin-top:10px}
+#grownup .force-actions select{width:100%}
+@media(max-width:480px){
+  #grownup .panel{padding:16px}
+  #grownup button{padding-inline:11px}
+  #grownup .demoTop .actions{gap:6px}
+  #grownup .force-actions select{font-size:16px;flex-basis:100%}
+  #grownup .force-actions button{flex:1 1 auto}
+  #grownup .demoTools .actions{display:grid;grid-template-columns:1fr 1fr}
+  #grownup .packChoices button{padding:8px 5px}
+}
 #openExpanded,#unlockExpanded{position:relative;z-index:2}
 #cards .card.locked{aspect-ratio:3/4}
 @media(max-width:600px){
@@ -453,7 +488,59 @@ main>section.tab-enter{animation-duration:.16s}
 <div class="hero"><div class="eyebrow">SERIES 01 • THE FIRST EDITION</div><h1>Stuffed Pack</h1><p>24 characters. One very chaotic collection.</p><div id="originalWrap"><div class="packwrap foil-wrap"><div class="halo"></div><div class="foil-pack" role="img" aria-label="Stuffed Pack with Snuggie, Bun Buns and Snuffles"><div class="foil-body"></div><div class="foil-top"></div><div class="foil-tear-line" aria-hidden="true"></div></div></div></div><button class="primary" id="open">Open pack · 1 token</button><div class="note" id="baseHint"></div></div><div class="panel"><div class="row"><h2 id="originalProgressTitle">Your collection</h2><strong id="progressText">0 / 24</strong></div><div class="progress"><i id="bar" style="width:0%"></i></div><p class="binder-summary" id="shinyProgress">0 / 24 shiny cards</p></div></section><section id="collection" class="hidden"><div class="panel"><div class="packChoices" id="binderChoices" role="group" aria-label="Choose a pack" hidden>
 <button data-binder="expanded" aria-pressed="false">Stuffed Expanded<small id="expandedBinderCount"></small></button>
 <button data-binder="stuffed" aria-pressed="true">Stuffed Pack<small id="baseBinderCount"></small></button>
-</div><div class="row"><h2 id="binderTitle">Card binder</h2><strong id="count"></strong></div><p id="binderInfo" class="muted">Series 01 • Three copies automatically make a card shiny.</p><div id="artStatus" class="art-status" role="status"></div><div id="cards" class="grid"></div></div></section><section id="grownup" class="hidden"><div class="panel"><div class="eyebrow">SHARED DEMO CONTROLS</div><h2>Token station</h2><p class="muted">Add or remove a token from the shared family collection.</p><div class="actions"><button id="give">+1 Token</button><button id="take">−1 Token</button></div><div id="demoGroup" hidden><label class="force-label" for="demoPack">Pack for all card controls</label><select id="demoPack"><option value="stuffed">Stuffed Pack</option><option value="expanded">Stuffed Expanded Pack</option></select></div><div class="actions"><button id="reset">Reset pack cards</button><button id="unlockAll">Add all pack cards</button></div><div id="toast" class="toast" role="status"></div><p class="note">Reset clears this pack’s copies on every device. Tokens and pack access stay the same.</p></div><div class="panel"><div class="eyebrow">PACK TESTING</div><h2>Force next card</h2><p class="muted">Choose a card for the next opening of the selected pack. Uses one token and counts as a regular copy. Fully shiny cards cannot be pulled again.</p><label for="forceCard" class="force-label">Card to test</label><div class="force-actions"><select id="forceCard"></select><button id="queueForce">Force next pull</button><button id="clearForce">Clear</button></div><p id="forceStatus" class="force-status" role="status" aria-live="polite">Next pull: random</p></div><div class="panel remove-panel"><h2>Remove cards</h2><p class="muted">Select a card you own and remove one or all copies from the shared collection. Tokens stay unchanged.</p><label for="removeCard" class="force-label">Card to remove</label><div class="force-actions"><select id="removeCard"><option value="">Choose a collected card…</option></select><button type="button" class="remove-action" id="removeOne">Remove 1 copy</button><button type="button" class="remove-action" id="removeAllCopies">Remove all copies</button></div><p id="removeStatus" class="force-status" role="status" aria-live="polite"></p></div></section></main>
+</div><div class="row"><h2 id="binderTitle">Card binder</h2><strong id="count"></strong></div><p id="binderInfo" class="muted">Series 01 • Three copies automatically make a card shiny.</p><div id="artStatus" class="art-status" role="status"></div><div id="cards" class="grid"></div></div></section><section id="grownup" class="hidden">
+  <div class="panel demoTop">
+    <div class="eyebrow">SHARED DEMO CONTROLS</div>
+    <div class="row">
+      <h2>Tokens</h2>
+      <div class="actions"><button id="give">+1 Token</button><button id="take">−1 Token</button></div>
+    </div>
+    <div class="demoAccess">
+      <div>
+        <h2 id="accessTitle">Stuffed Expanded Pack</h2>
+        <p class="accessState" id="accessState" role="status"></p>
+      </div>
+      <button id="toggleExpanded" type="button" aria-describedby="accessNote" disabled>Activate</button>
+    </div>
+    <p id="accessNote" class="note">Changes pack access on all devices. Keeps cards, tokens and any paid unlock.</p>
+    <div id="toast" class="toast" role="status"></div>
+  </div>
+  <div class="panel demoTools">
+    <h2>Choose a pack</h2>
+    <div class="packChoices" id="demoGroup" role="group" aria-label="Pack to edit">
+      <button type="button" id="pickStuffed" aria-pressed="true">Stuffed Pack<small id="demoBaseCount"></small></button>
+      <button type="button" id="pickExpanded" aria-pressed="false">Stuffed Expanded<small id="demoExtraCount"></small></button>
+    </div>
+    <div class="actions">
+      <button id="unlockAll">Add all 24 cards</button>
+      <button id="reset">Reset this pack</button>
+    </div>
+    <p class="note" id="editNote"></p>
+    <div id="packToast" role="status"></div>
+    <div class="demoPart">
+      <h2>Force next card</h2>
+      <label for="forceCard" class="force-label" id="forceLabel"></label>
+      <div class="force-actions">
+        <select id="forceCard"></select>
+        <button id="queueForce">Force next pull</button>
+        <button id="clearForce">Clear</button>
+      </div>
+      <p id="forceStatus" class="force-status" role="status"></p>
+      <p class="note">Only the next opening of this pack uses your pick. Opening costs 1 token. Shiny cards are excluded.</p>
+    </div>
+    <div class="demoPart remove-panel">
+      <h2>Remove cards</h2>
+      <label for="removeCard" class="force-label" id="removeLabel"></label>
+      <div class="force-actions">
+        <select id="removeCard"><option value="">Choose a collected card…</option></select>
+        <button type="button" class="remove-action" id="removeOne">Remove 1 copy</button>
+        <button type="button" class="remove-action" id="removeAllCopies">Remove all copies</button>
+      </div>
+      <p id="removeStatus" class="force-status" role="status"></p>
+    </div>
+  </div>
+</section>
+</main>
 
 <div id="overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Card reveal"><div class="stage" id="stage"></div></div>
 <script>
@@ -474,7 +561,8 @@ const price=20;
 const coverUrl='/expanded-v1/cover.webp';
 let binderPack='stuffed',demoPack='stuffed',unlocking=false,opening=null;
 const packCards=pack=>pack==='expanded'?expandedCatalog:originalOrder;
-const pool=(pack=demoPack)=>pack==='expanded'&&!data.expandedUnlocked?[]:packCards(pack).filter(c=>copies(c)<3);
+const eligibleCards=pack=>packCards(pack).filter(c=>copies(c)<3);
+const pool=pack=>pack==='expanded'&&!data.expandedUnlocked?[]:eligibleCards(pack);
 const forcedId=()=>demoPack==='expanded'?data.expandedForced:data.forcedNext;
 for(const c of expandedCatalog)artwork[c.id]='/expanded-v1/'+c.id+'.webp';
 function stats(pack){
@@ -519,18 +607,46 @@ function render(){
   if($('balance').textContent!==balanceLabel)$('balance').textContent=balanceLabel;
   const {n,total}=renderPack('stuffed');
   const unlocked=!!data.expandedUnlocked;
-  if(!unlocked){demoPack='stuffed';binderPack='stuffed'}
-  $('expandedOffer').hidden=unlocked||n!==total;
-  if(n===total&&!unlocked&&!$('previewExpanded').firstElementChild.hasAttribute('src'))$('previewExpanded').firstElementChild.src=coverUrl;
+  if(!unlocked)binderPack='stuffed';
+  $('expandedOffer').hidden=unlocked||!!data.expandedPurchased||n!==total;
+  if(!$('expandedOffer').hidden&&!$('previewExpanded').firstElementChild.hasAttribute('src'))$('previewExpanded').firstElementChild.src=coverUrl;
   $('expandedHome').hidden=!unlocked;
   if(unlocked)renderPack('expanded');
-  $('demoGroup').hidden=!unlocked;$('demoPack').value=demoPack;
+  renderDemo();
   $('originalProgressTitle').textContent=unlocked?'Stuffed Pack':'Your collection';
   renderBinder();renderForce();renderRemoval();mutationControls();renderReward(n,total);
 }
-$('demoPack').onchange=()=>{
-  demoPack=data.expandedUnlocked?$('demoPack').value:'stuffed';
-  setRemoveStatus();$('toast').textContent='';render();
+function renderDemo(){
+  const active=!!data.expandedUnlocked,paid=data.expandedPurchased??active;
+  $('accessState').textContent=active?(paid?'Active · Unlocked':'Active · Testing'):(paid?'Inactive · Unlock saved':'Inactive');
+  $('accessState').dataset.active=String(active);
+  $('toggleExpanded').textContent=active?'Deactivate':'Activate';
+  $('toggleExpanded').setAttribute('aria-pressed',String(active));
+  for(const [pack,button,count] of [['stuffed','pickStuffed','demoBaseCount'],['expanded','pickExpanded','demoExtraCount']]){
+    const {n,shiny,total}=stats(pack);
+    $(button).setAttribute('aria-pressed',String(pack===demoPack));
+    $(count).textContent=n+'/'+total+' · '+shiny+' shiny';
+  }
+  const name=titles[demoPack];
+  $('editNote').textContent=(demoPack==='expanded'&&!active?'Activate to open this pack. ':'')+'Reset clears only '+name+' cards and its queued pull on every device.';
+  $('forceLabel').textContent='Next card from '+name;
+  $('removeLabel').textContent='Collected cards in '+name;
+}
+function selectDemoPack(pack){
+  if(mutating||busy||!connected)return;
+  demoPack=pack;
+  $('forceCard').value='';$('removeCard').value='';
+  $('packToast').textContent='';setRemoveStatus();
+  renderDemo();renderForce();renderRemoval();mutationControls();
+}
+$('pickStuffed').onclick=()=>selectDemoPack('stuffed');
+$('pickExpanded').onclick=()=>selectDemoPack('expanded');
+$('toggleExpanded').onclick=async()=>{
+  if(!connected||mutating||busy)return;
+  const active=!data.expandedUnlocked;
+  $('toast').textContent='';
+  const result=await sharedAction('setExpandedAccess',{pack:'expanded',active});
+  if(result&&active)selectDemoPack('expanded');
 };
 for(const b of document.querySelectorAll('[data-binder]'))b.onclick=()=>{
   if(!data.expandedUnlocked)return;
@@ -541,7 +657,7 @@ $('previewExpanded').onclick=()=>{
   overlay.setAttribute('aria-label','Stuffed Expanded Pack preview');$('done').onclick=close;
 };
 $('unlockExpanded').onclick=async()=>{
-  if(unlocking||busy||mutating||!connected||data.expandedUnlocked||data.tokens<price||!rewardComplete())return;
+  if(unlocking||busy||mutating||!connected||data.expandedUnlocked||data.expandedPurchased||data.tokens<price||!rewardComplete())return;
   unlocking=true;
   const result=await sharedAction('unlockExpanded');
   unlocking=false;
@@ -579,7 +695,7 @@ async function removeSelected(mode){
   const c=selectedRemoval();
   if(!c||!connected||mutating||busy)return;
   const n=copies(c),amount=mode==='all'?n:1;
-  if(!confirm('Remove '+amount+' '+(amount===1?'copy':'copies')+' of '+c.name+' from the collection on every device? Your tokens will stay the same.'))return;
+  if(!confirm('Remove '+amount+' '+(amount===1?'copy':'copies')+' of '+c.name+' from '+titles[demoPack]+' on every device? Your tokens will stay the same.'))return;
   setRemoveStatus('Removing…');
   const result=await sharedAction('removeCard',{pack:demoPack,cardId:c.id,mode,expectedCopies:n});
   if(result){const left=result.state.copies[c.id]||0;setRemoveStatus(left?c.name+': '+left+' '+(left===1?'copy':'copies')+' remaining.':c.name+' removed from the collection.','success')}
@@ -588,8 +704,8 @@ async function removeSelected(mode){
 function mutationControls(){
   const blocked=!connected||mutating;
   $('give').disabled=blocked;$('take').disabled=blocked||data.tokens<=0;
-  $('demoPack').disabled=blocked;$('reset').disabled=blocked;$('unlockAll').disabled=blocked;
-  const eligible=pool();
+  for(const id of ['pickStuffed','pickExpanded','toggleExpanded','reset','unlockAll'])$(id).disabled=blocked||busy;
+  const eligible=eligibleCards(demoPack);
   $('forceCard').disabled=blocked||!eligible.length;
   $('queueForce').disabled=blocked||!$('forceCard').value||!eligible.length;
   $('clearForce').disabled=blocked||!eligible.some(c=>c.id===forcedId());
@@ -600,7 +716,7 @@ function mutationControls(){
     btn.textContent=!available?'All cards shiny!':!connected?(firstSync?'Connecting…':'Offline · reconnecting'):
       mutating&&opening===pack?'Opening…':data.tokens?'Open pack · 1 token':'No tokens yet';
   }
-  $('unlockExpanded').disabled=blocked||busy||data.expandedUnlocked||!rewardComplete()||data.tokens<price;
+  $('unlockExpanded').disabled=blocked||busy||data.expandedUnlocked||data.expandedPurchased||!rewardComplete()||data.tokens<price;
   $('unlockExpanded').textContent=unlocking?'Unlocking…':'Unlock for '+price+' tokens';
   const needed=price-data.tokens;
   $('priceHint').textContent=!connected?(firstSync?'Checking balance…':'Reconnect to unlock.'):
@@ -650,7 +766,7 @@ async function sharedAction(action,extra={}){
 function startSharedSync(){void syncNow();setInterval(()=>{if(!document.hidden)void syncNow()},5000);window.addEventListener('focus',()=>void syncNow());window.addEventListener('online',()=>void syncNow());document.addEventListener('visibilitychange',()=>{if(!document.hidden)void syncNow()})}
 function card(c,count=copies(c)){const a=artwork[c.id],shiny=count===3;return '<div class="card full-art '+c.rarity.toLowerCase()+(shiny?' shiny':'')+'">'+(a?'<img src="'+a+'" alt="'+c.name+' — '+c.rarity+(shiny?' — Shiny':'')+'" decoding="async">':'<div class="fallback"><strong>'+c.name+'</strong><small>'+c.rarity+'</small><span class="muted">Artwork pending</span></div>')+(shiny?'<span aria-hidden="true" class="shiny-spark a">✦</span><span aria-hidden="true" class="shiny-spark b">✧</span><span aria-hidden="true" class="shiny-spark c">✦</span>':'')+'</div>'}
 function label(c,n=copies(c)){return '<div class="copy-label'+(n===3?' shiny-label':'')+'">'+(n===3?'✦ Shiny · 3/3':n+' / 3 copies')+'</div>'}
-function renderForce(){const select=$('forceCard'),previous=Number(select.value);const eligible=pool();const ordered=eligible;const queued=eligible.find(c=>c.id===forcedId());select.innerHTML='<option value="">Choose a card…</option>'+rarityOrder.map(r=>{const group=ordered.filter(c=>c.rarity===r);return group.length?'<optgroup label="'+r+'">'+group.map(c=>'<option value="'+c.id+'">'+c.name+' ('+copies(c)+'/3)</option>').join('')+'</optgroup>':''}).join('');select.value=queued?String(queued.id):ordered.some(c=>c.id===previous)?String(previous):'';select.disabled=!connected||mutating||!eligible.length;$('queueForce').disabled=!connected||mutating||!select.value||!eligible.length;$('clearForce').disabled=!connected||mutating||!queued;$('forceStatus').textContent=queued?'Next pull: '+queued.name+' · queued once':eligible.length?'Next pull: random':'All cards shiny — no eligible cards';$('forceStatus').classList.toggle('queued',!!queued)}
+function renderForce(){const select=$('forceCard'),previous=Number(select.value);const eligible=eligibleCards(demoPack);const ordered=eligible;const queued=eligible.find(c=>c.id===forcedId());select.innerHTML='<option value="">Choose a card…</option>'+rarityOrder.map(r=>{const group=ordered.filter(c=>c.rarity===r);return group.length?'<optgroup label="'+r+'">'+group.map(c=>'<option value="'+c.id+'">'+c.name+' ('+copies(c)+'/3)</option>').join('')+'</optgroup>':''}).join('');select.value=queued?String(queued.id):ordered.some(c=>c.id===previous)?String(previous):'';select.disabled=!connected||mutating||!eligible.length;$('queueForce').disabled=!connected||mutating||!select.value||!eligible.length;$('clearForce').disabled=!connected||mutating||!queued;$('forceStatus').textContent=queued?titles[demoPack]+' will give '+queued.name+' once.':eligible.length?'Next pull: random':'All cards shiny — no eligible cards';$('forceStatus').classList.toggle('queued',!!queued)}
 async function loadArtwork(){try{const r=await fetch('/stuffed-pack-artwork.json',{cache:'no-store'});if(!r.ok)throw Error('pending');const a=await r.json();if(!catalog.every(c=>typeof a[c.id]==='string'&&a[c.id].startsWith('data:image/webp;base64,')&&/^[A-Za-z0-9+/=]+$/.test(a[c.id].slice('data:image/webp;base64,'.length))))throw Error('incomplete artwork');for(const c of catalog)artwork[c.id]=a[c.id];$('artStatus').textContent='';render()}catch{$('artStatus').textContent='Card artwork upload pending.'}}
 let activeTab='packs';let secretTapCount=0,secretTapTimer=null,secretPointer=null;
 const tokenButton=$('balance'),secretTapPause=1250;
@@ -693,12 +809,12 @@ function tab(t){resetSecretTaps();if(!['packs','collection','grownup'].includes(
 $('removeOne').onclick=()=>removeSelected('one');
 $('removeAllCopies').onclick=()=>removeSelected('all');
 $('forceCard').onchange=mutationControls;
-$('queueForce').onclick=async()=>{const c=pool().find(c=>c.id===Number($('forceCard').value));if(c)await sharedAction('force',{pack:demoPack,cardId:c.id})};
+$('queueForce').onclick=async()=>{const c=eligibleCards(demoPack).find(c=>c.id===Number($('forceCard').value));if(c)await sharedAction('force',{pack:demoPack,cardId:c.id})};
 $('clearForce').onclick=async()=>{const r=await sharedAction('clear',{pack:demoPack});if(r){$('forceCard').value='';mutationControls()}};
 $('give').onclick=async()=>{if(await sharedAction('give'))$('toast').textContent='One token added to your shared collection!'};
 $('take').onclick=async()=>{if(connected&&!mutating&&data.tokens>0&&await sharedAction('take'))$('toast').textContent='One token removed from your shared collection.'};
-$('reset').onclick=async()=>{if(!connected||mutating||!confirm('Reset all cards in '+titles[demoPack]+' on every device? Tokens and pack access will stay the same.'))return;if(await sharedAction('reset',{pack:demoPack}))$('toast').textContent=titles[demoPack]+' cards reset!'};
-$('unlockAll').onclick=async()=>{if(await sharedAction('unlockAll',{pack:demoPack}))$('toast').textContent='All 24 '+titles[demoPack]+' cards added!'};
+$('reset').onclick=async()=>{if(!connected||mutating||!confirm('Reset all cards in '+titles[demoPack]+' on every device? Tokens and pack access will stay the same.'))return;setRemoveStatus();if(await sharedAction('reset',{pack:demoPack}))$('packToast').textContent=titles[demoPack]+' cards reset!'};
+$('unlockAll').onclick=async()=>{setRemoveStatus();if(await sharedAction('unlockAll',{pack:demoPack}))$('packToast').textContent='All 24 '+titles[demoPack]+' cards added!'};
 const overlay=$('overlay'),stage=$('stage');let prevFocus;let revealTimers=[];const reducedMotion=()=>window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 let rewardOpened=false,rewardWasComplete=null,rewardPending=false,rewardModalComplete=null;
