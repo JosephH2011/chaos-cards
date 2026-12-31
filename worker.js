@@ -6,7 +6,8 @@ const makeSet=(entries,offset)=>entries.map(([name,rarity],i)=>({id:offset+i+1,n
 const baseCards=makeSet(firstSet,0),extraCards=makeSet(secondSet,24);
 const familyRarities=['Common','Uncommon','Rare','Epic','Legendary'];
 const familyWeights={Common:35,Uncommon:30,Rare:20,Epic:12,Legendary:3};
-const familyFresh=()=>({tokens:1,copies:{},legendaryMisses:0,forcedNext:null,expandedUnlocked:false,expandedPurchased:false,expandedMisses:0,expandedForced:null});
+const shinyProgressPercent=70;
+const familyFresh=()=>({openedPacks:Object.fromEntries(Object.keys(familyPacks).map(id=>[id,false])),tokens:1,copies:{},legendaryMisses:0,forcedNext:null,expandedUnlocked:false,expandedPurchased:false,expandedMisses:0,expandedForced:null});
 // The same registry drives the API, event picker and pack-specific controls.
 const familyPacks={
   stuffed:{title:'Stuffed Pack',cards:baseCards,forced:'forcedNext',misses:'legendaryMisses',
@@ -62,6 +63,11 @@ function familyClean(value,legacy=false){
       }
     }
   }
+  // Existing collections predate first-pull tracking. Never infer this again after migration.
+  for(const [id,p] of Object.entries(familyPacks)){
+    s.openedPacks[id]=(!legacy&&typeof value.openedPacks?.[id]==='boolean')
+      ?value.openedPacks[id]:p.cards.some(c=>collected(s,c));
+  }
   return s;
 }
 function familyRandom(){const a=new Uint32Array(1);crypto.getRandomValues(a);return a[0]/4294967296}
@@ -74,6 +80,16 @@ function familyPick(s,catalog,queued,misses,random=familyRandom){
   let ticket=Math.floor(random()*group.remaining);for(const c of group.cards){const count=3-familyCopies(s,c);if(ticket<count)return c;ticket-=count}return group.cards[group.cards.length-1]
 }
 
+// Each rescue advances an owned non-shiny card or restores an entire missing stack.
+function rescuePick(s,event,cards,queued,random){
+  const lost=event.ids.filter(id=>event.missing[id]);
+  const home=cards.filter(c=>[1,2].includes(familyCopies(s,c)));
+  if(lost.includes(queued)||home.some(c=>c.id===queued))return queued;
+  if(!home.length||random()*100>=shinyProgressPercent)return lost[Math.floor(random()*lost.length)];
+  const ready=home.filter(c=>familyCopies(s,c)===2);
+  const candidates=ready.length?ready:home;
+  return candidates[Math.floor(random()*candidates.length)].id;
+}
 function familyApply(s,action,initialized,random=familyRandom){
   let pull=null;
   const pack=action.pack===undefined?'stuffed':action.pack;
@@ -107,14 +123,23 @@ function familyApply(s,action,initialized,random=familyRandom){
     case 'rescue':{
       if(!active||event?.phase!=='away'||event.key!==action.eventId)
         return {error:'The rescue has already ended or changed.',status:409};
-      const lost=event.ids.filter(id=>event.missing[id]);
-      const cardId=lost.includes(s[forced])?s[forced]:lost[Math.floor(random()*lost.length)];
+      // Older installed pages advertised free rescues. Require the up-to-date price.
+      if(action.expectedCost!==1)return {error:'Rescue packs now cost 1 token. Reopen the app to continue.',status:409};
+      if(s.tokens<1)return {error:'You need 1 token to open a rescue pack.',status:409};
+      const cardId=rescuePick(s,event,cards,s[forced],random);
+      s.tokens--;
       if(s[forced]===cardId)s[forced]=null;
-      const count=event.missing[cardId];
-      s.copies[cardId]=count;
-      delete event.missing[cardId];
-      if(lost.length===1)delete s.runaway;
-      pull={cardId,before:count-1,returned:true};
+      if(event.missing[cardId]){
+        const count=event.missing[cardId];
+        s.copies[cardId]=count;
+        delete event.missing[cardId];
+        if(!Object.keys(event.missing).length)delete s.runaway;
+        pull={cardId,before:count-1,returned:true,cost:1};
+      }else{
+        const before=s.copies[cardId];
+        s.copies[cardId]=before+1;
+        pull={cardId,before,returned:false,cost:1};
+      }
       break;
     }
 
@@ -155,19 +180,24 @@ function familyApply(s,action,initialized,random=familyRandom){
       for(const c of cards)if(!familyCopies(s,c))s.copies[c.id]=1;
       break;
     case 'force':
-      if(event?.missing&&!event.missing[action.cardId])return {error:'Choose a missing runner during the rescue.',status:409};
+      if(event?.missing&&!event.missing[action.cardId]&&!s.copies[action.cardId])return {error:'Choose a runner or an owned card during the rescue.',status:409};
       if(!cards.some(c=>c.id===action.cardId&&familyCopies(s,c)<3))return {error:'That card is no longer available.',status:409};
       s[forced]=action.cardId;break;
     case 'clear':s[forced]=null;break;
     case 'open':{
-      if(event?.missing)return {error:'A rescue is active. Open a free rescue pack instead.',status:409};
+      if(event?.missing)return {error:'A rescue is active. Open the rescue pack for 1 token.',status:409};
       const c=familyPick(s,cards,s[forced],s[misses],random);
       if(!c)return {error:'All cards in this pack are shiny!',status:409};
-      if(s.tokens<1)return {error:'No tokens left. The shared balance has changed.',status:409};
+      const cost=s.openedPacks?.[pack]?1:0;
+      if(action.expectedCost===0&&cost!==0)return {error:'The free pull was already used on another device. No tokens spent.',status:409};
+      if(s.tokens<cost)return {error:'No tokens left. The shared balance has changed.',status:409};
       const before=familyCopies(s,c);
-      s.tokens--;s.copies[c.id]=before+1;s[forced]=null;
+      s.tokens-=cost;
+      s.openedPacks??={};
+      s.openedPacks[pack]=true;
+      s.copies[c.id]=before+1;s[forced]=null;
       s[misses]=c.rarity==='Legendary'?0:Math.min(29,s[misses]+1);
-      pull={cardId:c.id,before};break;
+      pull={cardId:c.id,before,cost};break;
     }
     default:return {error:'Unknown action.',status:400}
   }
@@ -661,7 +691,7 @@ main>section.tab-enter{animation-duration:.16s}
   <div class="offer-copy">
     <div class="eyebrow">SERIES 02</div>
     <h2>Stuffed Expanded Pack</h2>
-    <p>Unlock 24 new cards for 20 tokens. Each pack costs 1 token to open.</p>
+    <p>Unlock 24 new cards for 20 tokens. Your first pull is free, then each pull costs 1 token.</p>
   </div>
   <button id="previewExpanded" aria-label="Preview Stuffed Expanded Pack cover">
     <img class="expanded-cover" width="176" height="264" alt="Stuffed Expanded Pack with Puppy, Pink Cow and Guardian Angel Bear">
@@ -711,7 +741,7 @@ main>section.tab-enter{animation-duration:.16s}
   <div class="panel" id="runawayAdmin">
     <div class="eyebrow">NEXT OPEN EVENT</div>
     <h2>Runaway Stuffies</h2>
-    <p>One random card of each rarity runs away. Five free rescues bring them all home.</p>
+    <p>One card of each rarity runs away. Each rescue pull costs 1 token and brings a friend home or adds a copy toward shiny.</p>
     <label for="eventPack">Event pack</label>
     <select id="eventPack"></select>
     <div id="rarityCheck"></div>
@@ -743,7 +773,7 @@ main>section.tab-enter{animation-duration:.16s}
         <button id="clearForce">Clear</button>
       </div>
       <p id="forceStatus" class="force-status" role="status"></p>
-      <p class="note">Only the next opening of this pack uses your pick. Opening costs 1 token. Shiny cards are excluded.</p>
+      <p class="note">Your pick applies once. Normal pack pricing applies. During a rescue, choose a missing friend or a card working toward shiny.</p>
     </div>
     <div class="demoPart remove-panel">
       <h2>Remove cards</h2>
@@ -884,7 +914,16 @@ $('previewRunaway').onclick=()=>{
   playRunaway(true,pack,rescuing(pack)?runnerCards():previewCast(pack));
 };
 
-const eligibleCards=pack=>rescuing(pack)?missingCards():packCards(pack).filter(c=>copies(c)<3);
+const shinyChance=${shinyProgressPercent};
+const pullCost=pack=>rescuing(pack)||data.openedPacks?.[pack]?1:0;
+const eligibleCards=pack=>packCards(pack).filter(c=>copies(c)<3&&(!rescuing(pack)||copies(c)>0||data.runaway.missing[c.id]));
+function rescueHint(pack){
+  const queued=eligibleCards(pack).find(c=>c.id===data[packsById[pack].forced]);
+  if(queued)return 'One card per rescue pack.';
+  const home=packCards(pack).filter(c=>copies(c)===1||copies(c)===2);
+  if(!home.length)return 'Your next pull brings a friend back with all their copies!';
+  return shinyChance+'% '+(home.some(c=>copies(c)===2)?'shiny upgrade':'second copy toward shiny')+' · '+(100-shinyChance)+'% chance to bring a friend home';
+}
 const pool=pack=>packAvailable(pack)?eligibleCards(pack):[];
 const forcedId=()=>data[packsById[demoPack].forced];
 for(const p of Object.values(packsById))if(p.art)for(const c of p.cards)artwork[c.id]=p.art+c.id+'.webp';
@@ -901,7 +940,8 @@ function renderPack(pack){
   $(p.bar).classList.toggle('rescue-bar',!!lost);
   $(p.home).classList.toggle('rescue-home',!!lost);
   $(p.shiny).textContent=shiny+' / '+total+' shiny cards'+(lost?' · '+lost+' ran away':'');
-  $(p.hint).textContent=lost?'Each free pack brings one friend home with all their copies.':
+  $(p.hint).textContent=lost?rescueHint(pack):
+    shiny!==total&&pullCost(pack)===0?'Your first pull is free. After that, each pull costs 1 token.':
     shiny===total?'Every card is shiny. Pack complete!':n===total?'Keep opening for shiny cards. Three copies make a shiny!':'One card per pack. Collect 3 copies to make a card shiny!';
   $(p.binder).textContent=progress+(lost?' · '+lost+' away':'');
 }
@@ -1039,9 +1079,11 @@ function mutationControls(){
   removeControls();
   for(const pack of Object.keys(packsById)){
     const btn=$(packsById[pack].open),available=pool(pack).length;
-    btn.disabled=blocked||busy||(!data.tokens&&!rescuing(pack))||!available;
+    const cost=pullCost(pack);
+    btn.disabled=blocked||busy||data.tokens<cost||!available;
     btn.textContent=!available?'All cards shiny!':!connected?(firstSync?'Connecting…':'Offline · reconnecting'):
-      mutating&&opening===pack?'Opening…':rescuing(pack)?'Open rescue pack · Free':data.tokens?'Open pack · 1 token':'No tokens yet';
+      mutating&&opening===pack?'Opening…':rescuing(pack)?'Open rescue pack · 1 token':
+      cost===0?'First pull · Free':data.tokens?'Open pack · 1 token':'No tokens yet';
   }
   $('unlockExpanded').disabled=blocked||busy||data.expandedUnlocked||data.expandedPurchased||!rewardComplete()||data.tokens<price;
   $('unlockExpanded').textContent=unlocking?'Unlocking…':'Unlock for '+price+' tokens';
@@ -1106,7 +1148,7 @@ function startSharedSync(){
 }
 function card(c,count=copies(c)){const a=artwork[c.id],shiny=count===3;return '<div class="card full-art '+c.rarity.toLowerCase()+(shiny?' shiny':'')+'">'+(a?'<img src="'+a+'" alt="'+c.name+' — '+c.rarity+(shiny?' — Shiny':'')+'" decoding="async">':'<div class="fallback"><strong>'+c.name+'</strong><small>'+c.rarity+'</small><span class="muted">Artwork pending</span></div>')+(shiny?'<span aria-hidden="true" class="shiny-spark a">✦</span><span aria-hidden="true" class="shiny-spark b">✧</span><span aria-hidden="true" class="shiny-spark c">✦</span>':'')+'</div>'}
 function label(c,n=copies(c)){return '<div class="copy-label'+(n===3?' shiny-label':'')+'">'+(n===3?'✦ Shiny · 3/3':n+' / 3 copies')+'</div>'}
-function renderForce(){const select=$('forceCard'),previous=Number(select.value);const eligible=eligibleCards(demoPack);const ordered=eligible;const queued=eligible.find(c=>c.id===forcedId());select.innerHTML='<option value="">Choose a card…</option>'+rarityOrder.map(r=>{const group=ordered.filter(c=>c.rarity===r);return group.length?'<optgroup label="'+r+'">'+group.map(c=>'<option value="'+c.id+'">'+c.name+' ('+copies(c)+'/3)</option>').join('')+'</optgroup>':''}).join('');select.value=queued?String(queued.id):ordered.some(c=>c.id===previous)?String(previous):'';select.disabled=!connected||mutating||!eligible.length;$('queueForce').disabled=!connected||mutating||!select.value||!eligible.length;$('clearForce').disabled=!connected||mutating||!queued;$('forceStatus').textContent=queued?titles[demoPack]+' will give '+queued.name+' once.':eligible.length?rescuing(demoPack)?'Next rescue brings back one missing card.':'Next pull: random':'All cards shiny — no eligible cards';$('forceStatus').classList.toggle('queued',!!queued)}
+function renderForce(){const select=$('forceCard'),previous=Number(select.value);const eligible=eligibleCards(demoPack);const ordered=eligible;const queued=eligible.find(c=>c.id===forcedId());select.innerHTML='<option value="">Choose a card…</option>'+rarityOrder.map(r=>{const group=ordered.filter(c=>c.rarity===r);return group.length?'<optgroup label="'+r+'">'+group.map(c=>'<option value="'+c.id+'">'+c.name+(data.runaway?.missing?.[c.id]?' (Away)':' ('+copies(c)+'/3)')+'</option>').join('')+'</optgroup>':''}).join('');select.value=queued?String(queued.id):ordered.some(c=>c.id===previous)?String(previous):'';select.disabled=!connected||mutating||!eligible.length;$('queueForce').disabled=!connected||mutating||!select.value||!eligible.length;$('clearForce').disabled=!connected||mutating||!queued;$('forceStatus').textContent=queued?titles[demoPack]+' will give '+queued.name+' once.':eligible.length?rescuing(demoPack)?rescueHint(demoPack):'Next pull: random':'All cards shiny — no eligible cards';$('forceStatus').classList.toggle('queued',!!queued)}
 async function loadArtwork(){try{const r=await fetch('/stuffed-pack-artwork.json',{cache:'no-store'});if(!r.ok)throw Error('pending');const a=await r.json();if(!catalog.every(c=>typeof a[c.id]==='string'&&a[c.id].startsWith('data:image/webp;base64,')&&/^[A-Za-z0-9+/=]+$/.test(a[c.id].slice('data:image/webp;base64,'.length))))throw Error('incomplete artwork');for(const c of catalog)artwork[c.id]=a[c.id];$('artStatus').textContent='';render()}catch{$('artStatus').textContent='Card artwork upload pending.'}}
 let activeTab='packs';let secretTapCount=0,secretTapTimer=null,secretPointer=null;
 const tokenButton=$('balance'),secretTapPause=1250;
@@ -1378,9 +1420,10 @@ function revealAnimatedPack(c,before){
   }
 }
 async function openPack(pack){
-  if(busy||mutating||!connected||(!data.tokens&&!rescuing(pack))||!pool(pack).length)return;
+  if(busy||mutating||!connected||data.tokens<pullCost(pack)||!pool(pack).length)return;
   busy=true;opening=pack;mutationControls();
-  const result=rescuing(pack)?await sharedAction('rescue',{pack,eventId:data.runaway.key}):await sharedAction('open',{pack});
+  const expectedCost=pullCost(pack);
+  const result=rescuing(pack)?await sharedAction('rescue',{pack,eventId:data.runaway.key,expectedCost}):await sharedAction('open',{pack,expectedCost});
   returnedPull=!!result?.pull?.returned;
   opening=null;
   const c=result?.pull&&packCards(pack).find(x=>x.id===result.pull.cardId);
