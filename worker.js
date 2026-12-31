@@ -7,6 +7,11 @@ const baseCards=makeSet(firstSet,0),extraCards=makeSet(secondSet,24);
 const familyRarities=['Common','Uncommon','Rare','Epic','Legendary'];
 const familyWeights={Common:35,Uncommon:30,Rare:20,Epic:12,Legendary:3};
 const familyFresh=()=>({tokens:1,copies:{},legendaryMisses:0,forcedNext:null,expandedUnlocked:false,expandedPurchased:false,expandedMisses:0,expandedForced:null});
+const runners=[26,30,35,47];
+function recallRunners(s){
+  if(s.runaway?.missing)Object.assign(s.copies,s.runaway.missing);
+  delete s.runaway;
+}
 const familyCopies=(s,c)=>s.copies[c.id]||0;
 function familyClean(value,legacy=false){
   if(!value||!Number.isSafeInteger(value.tokens)||value.tokens<0||!value.copies||typeof value.copies!=='object'||Array.isArray(value.copies))return null;
@@ -25,6 +30,18 @@ function familyClean(value,legacy=false){
   // Old saves used expandedUnlocked exclusively for a paid unlock.
   s.expandedPurchased=!legacy && (typeof value.expandedPurchased==='boolean'?value.expandedPurchased:s.expandedUnlocked);
   if(!legacy)restore(extraCards,'expandedMisses','expandedForced');
+  const event=value.runaway;
+  if(!legacy&&s.expandedUnlocked&&typeof event?.key==='string'){
+    if(event.phase==='armed'&&runners.every(id=>s.copies[id]))s.runaway={phase:'armed',key:event.key};
+    if(event.phase==='away'){
+      const missing={};
+      for(const id of runners){
+        const count=event.missing?.[id];
+        if(!s.copies[id]&&Number.isInteger(count)&&count>=1&&count<=3)missing[id]=count;
+      }
+      if(Object.keys(missing).length)s.runaway={phase:'away',key:event.key,missing};
+    }
+  }
   return s;
 }
 function familyRandom(){const a=new Uint32Array(1);crypto.getRandomValues(a);return a[0]/4294967296}
@@ -46,8 +63,42 @@ function familyApply(s,action,initialized,random=familyRandom){
   const cards=expanded?extraCards:baseCards;
   const forced=expanded?'expandedForced':'forcedNext',misses=expanded?'expandedMisses':'legendaryMisses';
   switch(action.action){
+    case 'armRunaway':{
+      if(!expanded||!s.expandedUnlocked||s.runaway||!runners.every(id=>s.copies[id]))return {error:'Activate Stuffed Expanded and collect all four runners before scheduling.',status:409};
+      s.runaway={phase:'armed',key:action.id};
+      break;
+    }
+    case 'startRunaway':{
+      if(!expanded||!s.expandedUnlocked||s.runaway?.phase!=='armed'||s.runaway.key!==action.eventId)return {unchanged:true};
+      const missing={};
+      for(const id of runners){missing[id]=s.copies[id];delete s.copies[id]}
+      s.runaway={key:action.eventId,phase:'away',missing};
+      pull={escaped:true};
+      break;
+    }
+    case 'revertRunaway':{
+      if(!expanded||!s.runaway||s.runaway.key!==action.eventId)return {unchanged:true};
+      recallRunners(s);
+      break;
+    }
+    case 'rescue':{
+      const event=s.runaway;
+      if(!expanded||!s.expandedUnlocked||event?.phase!=='away'||event.key!==action.eventId)
+        return {error:'The rescue has already ended or changed.',status:409};
+      const lost=runners.filter(id=>event.missing[id]);
+      const cardId=lost.includes(s.expandedForced)?s.expandedForced:lost[Math.floor(random()*lost.length)];
+      if(s.expandedForced===cardId)s.expandedForced=null;
+      const count=event.missing[cardId];
+      s.copies[cardId]=count;
+      delete event.missing[cardId];
+      if(lost.length===1)delete s.runaway;
+      pull={cardId,before:count-1,returned:true};
+      break;
+    }
+
     case 'setExpandedAccess':{
       if(!expanded||typeof action.active!=='boolean')return {error:'Invalid Expanded access setting.',status:400};
+      if(!action.active)recallRunners(s);
       s.expandedUnlocked=action.active;
       break;
     }
@@ -69,20 +120,25 @@ function familyApply(s,action,initialized,random=familyRandom){
       const count=familyCopies(s,c);
       if(count!==action.expectedCopies)return {error:'That card changed on another device. Select it again to remove copies.',status:409};
       if(action.mode==='all'||count===1)delete s.copies[c.id];else s.copies[c.id]=count-1;
+      if(expanded&&s.runaway?.phase==='armed'&&runners.includes(c.id)&&!s.copies[c.id])delete s.runaway;
       break
     }
 
     case 'reset':
+      if(expanded)delete s.runaway;
       for(const c of cards)delete s.copies[c.id];
       s[misses]=0;s[forced]=null;break;
     case 'unlockAll':
+      if(expanded&&s.runaway?.phase==='away')recallRunners(s);
       for(const c of cards)if(!familyCopies(s,c))s.copies[c.id]=1;
       break;
     case 'force':
+      if(expanded&&s.runaway?.missing&&!s.runaway.missing[action.cardId])return {error:'Choose a missing runner during the rescue.',status:409};
       if(!cards.some(c=>c.id===action.cardId&&familyCopies(s,c)<3))return {error:'That card is no longer available.',status:409};
       s[forced]=action.cardId;break;
     case 'clear':s[forced]=null;break;
     case 'open':{
+      if(expanded&&s.runaway?.missing)return {error:'A rescue is active. Open a free rescue pack instead.',status:409};
       const c=familyPick(s,cards,s[forced],s[misses],random);
       if(!c)return {error:'All cards in this pack are shiny!',status:409};
       if(s.tokens<1)return {error:'No tokens left. The shared balance has changed.',status:409};
@@ -127,6 +183,7 @@ async function familyApi(request,env){
       const previous=current.recent.find(x=>x.id===a.id);
       if(previous)return familyJson({...familyPublic(current),pull:previous.pull,duplicate:true});
       const next=familyApply(structuredClone(current.state),a,current.initialized);
+      if(next.unchanged)return familyJson({...familyPublic(current),pull:null});
       if(next.error)return familyJson({...familyPublic(current),error:next.error},next.status);
       const revision=current.revision+1,recent=[...current.recent,{id:a.id,pull:next.pull}].slice(-64);
       const stateJson=JSON.stringify(next.state),recentJson=JSON.stringify(recent);
@@ -455,6 +512,77 @@ main>section.tab-enter{animation-duration:.16s}
   #expandedHome .row h2{font-size:19px}
 }
 @media(prefers-reduced-motion:reduce){.expanded-cover{transition:none}}
+#runawayAdmin h2,#runawayBanner h2{margin:5px 0;font-size:clamp(22px,4vw,29px);line-height:1.15}
+#runawayAdmin p{color:#d7cbea;font-size:15px;margin:9px 0 15px}
+#runawayAdmin #eventStatus{margin:13px 0 0;color:#ffe29b}
+#runawayAdmin button{flex:1 1 auto;padding:10px 15px}
+#runawayAdmin #armRunaway{background:#ffda78;color:#231a33}
+#runawayAdmin #revertRunaway{border:1px solid #806598}
+#runawayBanner{background:radial-gradient(ellipse at top,#633955,transparent 72%),#281e3d;text-align:center;border:1px solid #a66a62;border-radius:24px;margin-bottom:16px;padding:18px 10px 15px}
+#runawayBanner .eyebrow,#runawayBanner p,.away-caption{color:#ffdc90}
+#runawayBanner p{font-size:14px;font-weight:650;margin:6px 0 12px}
+#runnerList{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:auto;max-width:460px}
+.runner-chip{display:grid;justify-items:center;font-size:clamp(11px,3vw,14px);font-weight:700}
+.runner-chip img{width:clamp(38px,12vw,56px);aspect-ratio:3/4;border-radius:4px;box-shadow:0 4px 15px #0c071fa8;margin-bottom:5px}
+.runner-chip.absent img{filter:grayscale(.85) brightness(.8);outline:1px dashed #ffda81;outline-offset:2px}
+.runner-chip small{font-weight:700;color:#ffda81}
+.runner-chip.home small{color:#97ffd2}
+#expandedBar.rescue-bar{background:repeating-linear-gradient(120deg,#ffc358 0 9px,#ff995c 9px 18px)}
+.card.locked.away-slot{border:1px dashed #ffc982;position:relative;color:#ffddac}
+.away-slot img{position:absolute;inset:0;width:100%;height:100%;filter:grayscale(1) brightness(.32);opacity:.8}
+.away-slot strong{position:relative;font-size:clamp(12px,3vw,17px);text-shadow:0 1px 7px #000}
+.overlay.escape-view{overflow:hidden;background:radial-gradient(ellipse at 50% 50%,#462d73fa,#140f28f9 80%);animation:escapeIn .55s both;touch-action:none;padding:0}
+@keyframes escapeIn{0%,36%{opacity:0}100%{opacity:1}}
+.escape-view .escape-stage{width:100%;display:grid;justify-items:center;gap:clamp(16px,6dvh,66px);isolation:isolate}
+.escape-stage .escape-title h2{font-size:clamp(25px,5vw,46px);margin:5px 0;letter-spacing:-1px;line-height:1.15}
+.runner-lineup{display:grid;width:min(94vw,1050px,165dvh);grid-template-columns:repeat(4,1fr);gap:4vw}
+.runner-slot{position:relative;min-width:0;text-align:center}
+.runner-slot strong{display:block;color:var(--glow);font-size:clamp(12px,2.6vw,17px);margin-top:22px}
+.runner-base{position:absolute;bottom:41px;left:-7%;width:114%;height:10%;background:linear-gradient(#1a1232,#493568);border-radius:50%;border:2px solid var(--glow);box-shadow:0 5px #211534,0 0 18px var(--glow),inset 0 -3px 9px var(--glow);opacity:.8;animation:emptyBase .4s calc(var(--wait) + 1.1s) both}
+@keyframes emptyBase{to{opacity:.26;box-shadow:0 4px #211534}}
+.runner-slot .card.full-art{width:100%;animation:runnerLook .45s calc(var(--wait) - .35s) both}
+.runner-track{animation:dashAway 1.85s calc(var(--wait) + 1s) cubic-bezier(.54,0,.8,.44) both}
+.runner-slot:nth-child(-n+2){--dir:-1}
+.runner-slot:nth-child(n+3){--dir:1}
+.runner-hop{animation:jumpOff .9s var(--wait) both}
+.runner-stride{position:relative;transform-origin:center bottom;animation:waddle .32s calc(var(--wait) + .9s) linear infinite}
+.runner-shoe{position:absolute;bottom:-9%;left:20%;width:24%;height:12%;border-radius:70% 60% 46% 48%;background:linear-gradient(#fff,var(--glow));box-shadow:0 3px 0 #25163c,0 0 10px var(--glow)}
+.runner-shoe.right{left:56%}
+.runner-streak{position:absolute;top:53%;width:50%;height:3px;background:#ffedc3;border-radius:10px;box-shadow:15px 12px #ffd9ee77,-12px -12px #ffffff85;left:calc(25% - var(--dir) * 65%);animation:streak .22s calc(var(--wait) + 1.28s) infinite both}
+@keyframes runnerLook{0%,100%{transform:none}28%{transform:rotate(-7deg)}65%{transform:rotate(6deg)}}
+@keyframes jumpOff{0%{transform:none}18%{transform:scale(1.09,.85) translateY(8%);animation-timing-function:ease-out}52%{transform:translateY(-27%) rotate(calc(var(--dir) * 11deg)) scale(1.08);animation-timing-function:ease-in}82%{transform:translateY(17%) scale(1.1,.9)}100%{transform:translateY(14%) scale(.96)}}
+@keyframes waddle{0%,50%,100%{transform:translateY(0)}25%{transform:translateY(-9%) rotate(-11deg)}75%{transform:translateY(-9%) rotate(11deg)}}
+@keyframes streak{0%{opacity:0;transform:scaleX(.1)}55%{opacity:.85}100%{opacity:0;transform:translateX(calc(var(--dir) * -60%)) scaleX(1.4)}}
+@keyframes dashAway{to{transform:translateX(calc(var(--dir) * 82vw)) translateY(10%)}}
+.escape-caption{font-size:clamp(15px,3.6vw,21px);font-weight:800;color:#ffdf99}
+#skipEscape{font-size:14px;min-width:94px;min-height:44px;border:1px solid #ffffff44;background:#221c37}
+@media(max-width:680px) and (orientation:portrait){
+ .runner-lineup{width:min(76vw,48dvh);grid-template-columns:1fr 1fr;gap:5dvh 10vw}
+ .runner-slot:nth-child(odd){--dir:-1}
+ .runner-slot:nth-child(even){--dir:1}
+ .escape-view .escape-stage{gap:3dvh}
+ .runner-slot strong{margin-top:17px}
+ .runner-base{bottom:30px}
+}
+@media(max-height:500px){
+ .runner-lineup{width:min(85vw,116dvh)}
+ .escape-view .escape-stage{gap:2.5dvh}
+ .escape-title .eyebrow{display:none}
+ .escape-stage .escape-title h2{font-size:20px}
+}
+@media(prefers-reduced-motion:reduce){
+ .overlay.escape-view,.escape-view *{animation:none!important}
+ .runner-shoe,.runner-streak{display:none}
+}
+.runner-slot strong{animation:runnerName .22s calc(var(--wait) + .26s) both}
+@keyframes runnerName{to{opacity:0;transform:translateY(6px)}}
+.runner-shoe{animation:runnerFeet .32s calc(var(--wait) + .81s) linear infinite both}
+.runner-shoe.right{animation-delay:calc(var(--wait) + .97s)}
+@keyframes runnerFeet{0%,100%{transform:translate(0,-110%)}30%{transform:translate(-42%,0) rotate(-20deg)}65%{transform:translate(42%,0) rotate(20deg)}}
+#runawayBanner:not([hidden])+.hero .foil-wrap{height:clamp(218px,38vh,330px)}
+#runawayBanner:not([hidden])+.hero .foil-pack{width:clamp(133px,24vh,205px)}
+@media(prefers-reduced-motion:reduce){.runner-slot strong{animation:none}}
+
 </style></head><body><header><div class="logo">CHAOS<span>CARDS</span> ⚡</div><div class="profile"><button type="button" id="rewardGift" aria-label="Pack reward"><span class="gift-symbol" aria-hidden="true"><span class="gift-bow"></span></span></button><button type="button" class="pill" id="balance">✦ 0</button><div id="syncStatus" class="sync-status" role="status" hidden></div></div><nav class="nav" aria-label="Navigation"><button class="active" data-tab="packs"><span>🎁</span>Packs</button><button data-tab="collection"><span>▤</span>Collection</button></nav></header>
 <main><section id="packs"><div id="expandedOffer" class="offer" hidden>
   <div class="offer-copy">
@@ -472,6 +600,12 @@ main>section.tab-enter{animation-duration:.16s}
   </div>
 </div>
 <div id="expandedHome" hidden>
+  <div id="runawayBanner" hidden>
+    <div class="eyebrow">STUFFED EXPANDED &nbsp; / &nbsp; RESCUE</div>
+    <h2>Uh-oh! Your guys ran away!</h2>
+    <p id="runnerProgress" role="status"></p>
+    <div id="runnerList"></div>
+  </div>
   <div class="hero expanded">
     <div class="eyebrow">SERIES 02</div>
     <h1 tabindex="-1" id="expandedHeading">Stuffed Expanded Pack</h1>
@@ -504,6 +638,17 @@ main>section.tab-enter{animation-duration:.16s}
     </div>
     <p id="accessNote" class="note">Changes pack access on all devices. Keeps cards, tokens and any paid unlock.</p>
     <div id="toast" class="toast" role="status"></div>
+  </div>
+  <div class="panel" id="runawayAdmin">
+    <div class="eyebrow">STUFFED EXPANDED</div>
+    <h2>Runaway Stuffies</h2>
+    <p>Little Lion, Beary, Ronnie and Jellybean hop out of the binder. Four free pack openings bring them back, one at a time.</p>
+    <div class="actions">
+      <button type="button" id="armRunaway" class="primary" disabled>Trigger on next open</button>
+      <button type="button" id="previewRunaway">Preview</button>
+      <button type="button" id="revertRunaway" disabled>Revert event</button>
+    </div>
+    <p class="note" id="eventStatus" role="status"></p>
   </div>
   <div class="panel demoTools">
     <h2>Choose a pack</h2>
@@ -561,7 +706,86 @@ const price=20;
 const coverUrl='/expanded-v1/cover.webp';
 let binderPack='stuffed',demoPack='stuffed',unlocking=false,opening=null;
 const packCards=pack=>pack==='expanded'?expandedCatalog:originalOrder;
-const eligibleCards=pack=>packCards(pack).filter(c=>copies(c)<3);
+const runawayCards=expandedCatalog.filter(c=>[26,30,35,47].includes(c.id));
+const missingCards=()=>runawayCards.filter(c=>data.runaway?.missing?.[c.id]);
+const rescuing=pack=>pack==='expanded'&&!!data.runaway?.missing;
+let launchPending=true,escapeScene=null,returnedPull=false;
+function updateRunaway(){
+  const event=data.runaway,lost=missingCards(),n=lost.length;
+  const needed=runawayCards.filter(c=>!copies(c)).map(c=>c.name);
+  $('eventStatus').textContent=event?.phase==='armed'?'Scheduled for the next device that opens or resumes the app.':
+    n?(4-n)+' of 4 home. Revert brings the others back with all their copies.':
+    !data.expandedUnlocked?'Activate Stuffed Expanded to schedule this event.':
+    needed.length?'Collect these cards first — '+needed.join(', ')+'.':
+    'Ready to schedule. Preview plays only here and keeps every card in place.';
+  $('armRunaway').disabled=!connected||mutating||busy||!!event||!data.expandedUnlocked||!!needed.length;
+  $('revertRunaway').disabled=!connected||mutating||busy||!event;
+  $('previewRunaway').disabled=busy||mutating;
+  $('revertRunaway').textContent=event?.phase==='armed'?'Cancel event':'Revert event';
+  $('runawayBanner').hidden=!n;
+  $('expandedBar').classList.toggle('rescue-bar',!!n);
+  if(!n)return;
+  const summary=n+' away · '+(4-n)+' of 4 back home';
+  $('runnerProgress').textContent=summary;
+  $('expandedShiny').textContent=stats('expanded').shiny+' / 24 shiny cards · '+n+' ran away';
+  $('expandedHint').textContent='Each free pack brings one friend home with all their copies.';
+  $('expandedBinderCount').textContent=stats('expanded').n+' / 24 · '+n+' away';
+  if($('runnerList').dataset.summary===lost.map(c=>c.id).join(','))return;
+  $('runnerList').dataset.summary=lost.map(c=>c.id).join(',');
+  $('runnerList').innerHTML=runawayCards.map(c=>'<div class="runner-chip '+(lost.includes(c)?'absent':'home')+'"><img src="'+artwork[c.id]+'" alt=""><span>'+c.name+'</span><small>'+(lost.includes(c)?'Away':'✓ Home')+'</small></div>').join('');
+}
+function playRunaway(preview){
+  const previous=binderPack;
+  escapeScene={preview,previous,key:data.runaway?.key};
+  busy=true;
+  binderPack='expanded';tab('collection');renderBinder();window.scrollTo(0,0);
+  const cast=runawayCards.map((c,i)=>{
+    const count=data.runaway?.missing?.[c.id]||copies(c)||1;
+    return '<div class="runner-slot" style="--wait:'+[1.22,1.55,1.76,1.36][i]+'s;--glow:'+['#ddd3ff','#83ffc5','#75ceff','#c98cff'][i]+'">'+
+      '<div class="runner-base"></div><div class="runner-track"><div class="runner-hop"><div class="runner-stride">'+
+      '<i class="runner-shoe"></i><i class="runner-shoe right"></i><i class="runner-streak"></i>'+card(c,count)+'</div></div></div>'+
+      '<strong>'+c.name+'</strong></div>';
+  }).join('');
+  overlay.classList.add('escape-view');
+  show('<div class="escape-title"><div class="eyebrow">'+(preview?'PREVIEW · ':'')+'COLLECTION &nbsp; / &nbsp; SERIES 02</div><h2>Stuffed Expanded</h2></div>'+
+    '<div class="runner-lineup">'+cast+'</div><div class="escape-caption" role="status">Wait… did those cards just move?</div><button id="skipEscape" type="button">'+(preview?'End preview':'Skip')+'</button>');
+  overlay.setAttribute('aria-label','Little Lion, Beary, Ronnie and Jellybean run away');
+  stage.classList.add('escape-stage');
+  const slow=reducedMotion();
+  revealAfter(slow?500:2370,()=>{stage.querySelector('.escape-caption').textContent='Hey! Come back!'});
+  revealAfter(slow?1700:4900,close);
+  $('skipEscape').onclick=close;
+}
+async function checkRunawayLaunch(){
+  if(!launchPending||document.hidden||!connected||busy||mutating||!overlay.classList.contains('hidden'))return;
+  launchPending=false;
+  if(data.runaway?.phase!=='armed')return;
+  const eventId=data.runaway.key;
+  for(const c of runawayCards){const img=new Image();img.src=artwork[c.id]}
+  busy=true;
+  const result=await sharedAction('startRunaway',{pack:'expanded',eventId});
+  busy=false;
+  if(result?.pull?.escaped&&data.runaway?.key===eventId&&data.runaway.missing){
+    playRunaway(false);
+  }else{
+    if(!result)launchPending=true;
+    mutationControls();
+  }
+}
+$('armRunaway').onclick=async()=>{
+  if($('armRunaway').disabled)return;
+  $('toast').textContent='';
+  await sharedAction('armRunaway',{pack:'expanded'});
+};
+$('revertRunaway').onclick=async()=>{
+  if(!data.runaway||$('revertRunaway').disabled)return;
+  const eventId=data.runaway.key;
+  $('toast').textContent='';
+  await sharedAction('revertRunaway',{pack:'expanded',eventId});
+};
+$('previewRunaway').onclick=()=>{if(!busy&&!mutating)playRunaway(true)};
+
+const eligibleCards=pack=>rescuing(pack)?missingCards():packCards(pack).filter(c=>copies(c)<3);
 const pool=pack=>pack==='expanded'&&!data.expandedUnlocked?[]:eligibleCards(pack);
 const forcedId=()=>demoPack==='expanded'?data.expandedForced:data.forcedNext;
 for(const c of expandedCatalog)artwork[c.id]='/expanded-v1/'+c.id+'.webp';
@@ -588,14 +812,16 @@ function renderBinder(){
   $('binderTitle').textContent=data.expandedUnlocked?titles[binderPack]:'Card binder';
   $('count').textContent=n+' / '+total;
   $('binderInfo').textContent='Series '+(isExtra?'02':'01')+' • '+shiny+' / '+total+' shiny cards';
+  if(isExtra&&rescuing('expanded'))$('binderInfo').textContent+=' · '+missingCards().length+' away';
   $('artStatus').hidden=isExtra;
   for(const b of document.querySelectorAll('[data-binder]'))b.setAttribute('aria-pressed',String(b.dataset.binder===binderPack));
-  const key=binderPack+":"+ordered.map(c=>copies(c)).join("")+":"+Boolean(artwork[1]);
+  const key=binderPack+":"+ordered.map(c=>copies(c)).join("")+":"+Boolean(artwork[1])+":"+missingCards().map(c=>c.id).join(",");
   if($("cards").dataset.view===key)return;
   const html=rarityOrder.map(r=>{
     const cards=ordered.filter(c=>c.rarity===r);
     return '<div class="rarity-heading '+r.toLowerCase()+'">'+r+' <small>'+cards.filter(c=>copies(c)>0).length+'/'+cards.length+'</small></div>'+cards.map(c=>{
       const number=String(c.id-(isExtra?24:0)).padStart(2,'0');
+      if(isExtra&&data.runaway?.missing?.[c.id])return '<div class="binder-card"><div class="card locked away-slot"><img alt="" src="'+artwork[c.id]+'"><strong>'+c.name+'</strong></div><div class="copy-label away-caption">Ran away!</div></div>';
       return copies(c)>0?'<div class="binder-card"><button data-card="'+c.id+'" aria-label="'+c.name+' — '+c.rarity+' — '+(copies(c)===3?'Shiny':copies(c)+' copies')+'">'+card(c)+'</button>'+label(c)+'</div>':
         '<div class="binder-card"><div class="card locked"><div class="art">?</div><small>#'+number+'</small><span style="font-size:11px">Undiscovered</span></div><div class="copy-label">0 / 3 copies</div></div>'
     }).join('')
@@ -703,6 +929,7 @@ async function removeSelected(mode){
 }
 function mutationControls(){
   const blocked=!connected||mutating;
+  updateRunaway();
   $('give').disabled=blocked;$('take').disabled=blocked||data.tokens<=0;
   for(const id of ['pickStuffed','pickExpanded','toggleExpanded','reset','unlockAll'])$(id).disabled=blocked||busy;
   const eligible=eligibleCards(demoPack);
@@ -712,9 +939,9 @@ function mutationControls(){
   removeControls();
   for(const pack of ['stuffed','expanded']){
     const btn=$(pack==='stuffed'?'open':'openExpanded'),available=pool(pack).length;
-    btn.disabled=blocked||busy||!data.tokens||!available;
+    btn.disabled=blocked||busy||(!data.tokens&&!rescuing(pack))||!available;
     btn.textContent=!available?'All cards shiny!':!connected?(firstSync?'Connecting…':'Offline · reconnecting'):
-      mutating&&opening===pack?'Opening…':data.tokens?'Open pack · 1 token':'No tokens yet';
+      mutating&&opening===pack?'Opening…':rescuing(pack)?'Open rescue pack · Free':data.tokens?'Open pack · 1 token':'No tokens yet';
   }
   $('unlockExpanded').disabled=blocked||busy||data.expandedUnlocked||data.expandedPurchased||!rewardComplete()||data.tokens<price;
   $('unlockExpanded').textContent=unlocking?'Unlocking…':'Unlock for '+price+' tokens';
@@ -727,7 +954,9 @@ function acceptShared(payload){
   if(payload.revision<revision)return true;
   const changed=payload.revision!==revision||JSON.stringify(data)!==JSON.stringify(payload.state);
   data=payload.state;revision=payload.revision;initialized=!!payload.initialized;saveShared();
-  if(changed)render();return true
+  if(changed)render();
+  if(escapeScene&&!escapeScene.preview&&data.runaway?.key!==escapeScene.key)close();
+  return true
 }
 async function cloudRequest(method,body){
   const r=await fetch('/api/collection',{method,cache:'no-store',headers:body?{'content-type':'application/json'}:{},...(body?{body:JSON.stringify(body)}:{})});
@@ -747,6 +976,7 @@ async function syncNow(){
       if(imported.ok)$('toast').textContent='Your previous browser collection is now shared!';
     }else if(!acceptShared(result.payload))throw Error('Invalid collection data');
     firstSync=false;migrationChecked=true;connected=true;syncStatus('● Synced','ok');mutationControls();
+    await checkRunawayLaunch();
   }catch{firstSync=false;connected=false;syncStatus('● Offline · read only','offline');mutationControls()}
   finally{polling=false}
 }
@@ -763,10 +993,20 @@ async function sharedAction(action,extra={}){
   }catch{connected=false;syncStatus('● Connection lost · checking progress','offline');$('toast').textContent='Could not confirm the change. The shared collection will reconnect automatically.';return null}
   finally{mutating=false;mutationControls();if(!connected)void syncNow()}
 }
-function startSharedSync(){void syncNow();setInterval(()=>{if(!document.hidden)void syncNow()},5000);window.addEventListener('focus',()=>void syncNow());window.addEventListener('online',()=>void syncNow());document.addEventListener('visibilitychange',()=>{if(!document.hidden)void syncNow()})}
+function startSharedSync(){
+  void syncNow();
+  setInterval(()=>{if(!document.hidden)void syncNow()},5000);
+  window.addEventListener('focus',()=>void syncNow());
+  window.addEventListener('online',()=>void syncNow());
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){launchPending=true;return}
+    void syncNow();
+  });
+  window.addEventListener('pageshow',e=>{if(e.persisted)void syncNow()});
+}
 function card(c,count=copies(c)){const a=artwork[c.id],shiny=count===3;return '<div class="card full-art '+c.rarity.toLowerCase()+(shiny?' shiny':'')+'">'+(a?'<img src="'+a+'" alt="'+c.name+' — '+c.rarity+(shiny?' — Shiny':'')+'" decoding="async">':'<div class="fallback"><strong>'+c.name+'</strong><small>'+c.rarity+'</small><span class="muted">Artwork pending</span></div>')+(shiny?'<span aria-hidden="true" class="shiny-spark a">✦</span><span aria-hidden="true" class="shiny-spark b">✧</span><span aria-hidden="true" class="shiny-spark c">✦</span>':'')+'</div>'}
 function label(c,n=copies(c)){return '<div class="copy-label'+(n===3?' shiny-label':'')+'">'+(n===3?'✦ Shiny · 3/3':n+' / 3 copies')+'</div>'}
-function renderForce(){const select=$('forceCard'),previous=Number(select.value);const eligible=eligibleCards(demoPack);const ordered=eligible;const queued=eligible.find(c=>c.id===forcedId());select.innerHTML='<option value="">Choose a card…</option>'+rarityOrder.map(r=>{const group=ordered.filter(c=>c.rarity===r);return group.length?'<optgroup label="'+r+'">'+group.map(c=>'<option value="'+c.id+'">'+c.name+' ('+copies(c)+'/3)</option>').join('')+'</optgroup>':''}).join('');select.value=queued?String(queued.id):ordered.some(c=>c.id===previous)?String(previous):'';select.disabled=!connected||mutating||!eligible.length;$('queueForce').disabled=!connected||mutating||!select.value||!eligible.length;$('clearForce').disabled=!connected||mutating||!queued;$('forceStatus').textContent=queued?titles[demoPack]+' will give '+queued.name+' once.':eligible.length?'Next pull: random':'All cards shiny — no eligible cards';$('forceStatus').classList.toggle('queued',!!queued)}
+function renderForce(){const select=$('forceCard'),previous=Number(select.value);const eligible=eligibleCards(demoPack);const ordered=eligible;const queued=eligible.find(c=>c.id===forcedId());select.innerHTML='<option value="">Choose a card…</option>'+rarityOrder.map(r=>{const group=ordered.filter(c=>c.rarity===r);return group.length?'<optgroup label="'+r+'">'+group.map(c=>'<option value="'+c.id+'">'+c.name+' ('+copies(c)+'/3)</option>').join('')+'</optgroup>':''}).join('');select.value=queued?String(queued.id):ordered.some(c=>c.id===previous)?String(previous):'';select.disabled=!connected||mutating||!eligible.length;$('queueForce').disabled=!connected||mutating||!select.value||!eligible.length;$('clearForce').disabled=!connected||mutating||!queued;$('forceStatus').textContent=queued?titles[demoPack]+' will give '+queued.name+' once.':eligible.length?rescuing(demoPack)?'Next rescue brings back one missing card.':'Next pull: random':'All cards shiny — no eligible cards';$('forceStatus').classList.toggle('queued',!!queued)}
 async function loadArtwork(){try{const r=await fetch('/stuffed-pack-artwork.json',{cache:'no-store'});if(!r.ok)throw Error('pending');const a=await r.json();if(!catalog.every(c=>typeof a[c.id]==='string'&&a[c.id].startsWith('data:image/webp;base64,')&&/^[A-Za-z0-9+/=]+$/.test(a[c.id].slice('data:image/webp;base64,'.length))))throw Error('incomplete artwork');for(const c of catalog)artwork[c.id]=a[c.id];$('artStatus').textContent='';render()}catch{$('artStatus').textContent='Card artwork upload pending.'}}
 let activeTab='packs';let secretTapCount=0,secretTapTimer=null,secretPointer=null;
 const tokenButton=$('balance'),secretTapPause=1250;
@@ -852,7 +1092,16 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden)queueMicro
 function cancelReveal(){for(const t of revealTimers)clearTimeout(t);revealTimers=[];overlay.classList.remove('fx-flash');overlay.querySelector('.impact-rays')?.remove();overlay.querySelector('.rare-transit')?.remove();overlay.querySelector('.rare-burst')?.remove();overlay.querySelector('.epic-transit')?.remove();overlay.querySelector('.epic-burst')?.remove();overlay.querySelector('.legendary-transit')?.remove();overlay.querySelector('.legendary-burst')?.remove();stage.classList.remove('foil-tearing','fx-reveal','rare-reveal','epic-reveal','epic-splitting','legendary-preparing','legendary-reveal')}
 function revealAfter(ms,fn){const t=setTimeout(()=>{revealTimers=revealTimers.filter(x=>x!==t);if(!overlay.classList.contains('hidden'))fn()},ms);revealTimers.push(t)}
 function show(markup){overlay.setAttribute('aria-label','Card reveal');if(overlay.classList.contains('hidden'))prevFocus=document.activeElement;overlay.querySelector('.impact-rays')?.remove();overlay.querySelector('.rare-burst')?.remove();overlay.querySelector('.epic-burst')?.remove();overlay.querySelector('.legendary-burst')?.remove();stage.className='stage';stage.innerHTML=markup;overlay.classList.remove('hidden');document.querySelector('header').inert=true;document.querySelector('main').inert=true;document.querySelector('nav').inert=true;const b=stage.querySelector('button');if(b)b.focus({preventScroll:true})}
-function close(){cancelReveal();rewardOpened=false;rewardModalComplete=null;overlay.classList.add('hidden');document.querySelector('header').inert=false;document.querySelector('main').inert=false;document.querySelector('nav').inert=false;busy=false;render();if(prevFocus&&!prevFocus.disabled)prevFocus.focus();else document.querySelector('[data-tab="collection"]').focus();void syncNow()}
+function close(){
+  const scene=escapeScene;
+  if(scene){
+    escapeScene=null;overlay.classList.remove('escape-view');stage.classList.remove('escape-stage');
+    stage.innerHTML='';
+    if(scene.preview)binderPack=scene.previous;
+    tab(scene.preview?'grownup':'packs');
+    prevFocus=scene.preview?$('previewRunaway'):$('expandedHeading');
+  }
+  cancelReveal();rewardOpened=false;rewardModalComplete=null;overlay.classList.add('hidden');document.querySelector('header').inert=false;document.querySelector('main').inert=false;document.querySelector('nav').inert=false;busy=false;render();if(prevFocus&&!prevFocus.disabled)prevFocus.focus();else document.querySelector('[data-tab="collection"]').focus();void syncNow()}
 document.addEventListener('keydown',e=>{if(!overlay.classList.contains('hidden')&&e.key==='Escape')close()});
 const rainbowColors=['#ff6297','#ff9b54','#ffe36e','#75ef9a','#57e5f5','#75a6ff','#b68bff','#f47ee6'];
 const goldColors=['#ffe284','#ffc94f','#fff4b4','#ffc467'];
@@ -996,8 +1245,8 @@ function legendaryImpact(shiny){
 
 function showPulledCard(c,before,animated,preparedArt=null){
   const rare=animated&&c.rarity==='Rare',epic=animated&&c.rarity==='Epic',legendary=animated&&c.rarity==='Legendary';const face=rare?card(c,before+1).replace(/<\/div>$/,'<span class="rare-silhouette" aria-hidden="true"></span><span class="rare-scan" aria-hidden="true"></span></div>'):epic?card(c,before+1).replace(/<\/div>$/,'<span class="epic-silhouette" aria-hidden="true"><i class="epic-silhouette-bolt"></i></span><span class="epic-art-sweep" aria-hidden="true"></span></div>'):card(c,before+1);
-  const title=before===2?'Shiny unlocked!':before===1?'Another copy!':'New card!';
-  show('<div class="eyebrow impact-chrome">'+(legendary?'LEGENDARY · PACK OPENED':'PACK OPENED')+'</div><h2 class="impact-chrome">'+title+'</h2><div class="revealgrid">'+(animated&&!rare&&!epic&&!legendary?impactDecoration(before===2):'')+face+label(c,before+1)+'</div><div class="impact-chrome"><button class="primary" id="done">Back to binder ✓</button><p>'+(before===2?c.name+' is now shiny and removed from this pack.':before===1?'Two copies! One more to make it shiny.':c.name+' added to your collection.')+'</p></div>');
+  const title=returnedPull?'Welcome home!':before===2?'Shiny unlocked!':before===1?'Another copy!':'New card!';
+  show('<div class="eyebrow impact-chrome">'+(legendary?'LEGENDARY · PACK OPENED':'PACK OPENED')+'</div><h2 class="impact-chrome">'+title+'</h2><div class="revealgrid">'+(animated&&!rare&&!epic&&!legendary?impactDecoration(before===2):'')+face+label(c,before+1)+'</div><div class="impact-chrome"><button class="primary" id="done">Back to binder ✓</button><p>'+(returnedPull?c.name+' is back in your collection!':before===2?c.name+' is now shiny and removed from this pack.':before===1?'Two copies! One more to make it shiny.':c.name+' added to your collection.')+'</p></div>');
   if((epic||legendary)&&preparedArt){const img=stage.querySelector('.card img');if(img&&img.getAttribute('src')===preparedArt.getAttribute('src')){preparedArt.alt=img.alt;img.replaceWith(preparedArt)}}
   if(animated){stage.classList.add('fx-reveal');if(rare){stage.classList.add('rare-reveal');rareImpact(before===2);const done=$('done');done.disabled=true;stage.tabIndex=-1;stage.focus({preventScroll:true});revealAfter(1960,()=>{done.disabled=false;if(document.activeElement===stage)done.focus({preventScroll:true})})}else if(epic){stage.classList.add('epic-reveal');epicImpact(before===2);const done=$('done');done.disabled=true;stage.tabIndex=-1;stage.focus({preventScroll:true});revealAfter(1900,()=>{done.disabled=false;if(document.activeElement===stage)done.focus({preventScroll:true})})}else if(legendary){stage.classList.add('legendary-reveal');legendaryImpact(before===2);const done=$('done');done.disabled=true;stage.tabIndex=-1;stage.focus({preventScroll:true});revealAfter(1250,()=>{done.disabled=false;if(document.activeElement===stage)done.focus({preventScroll:true})})}else screenImpact(before===2)}
   $('done').onclick=()=>{close();tab('collection');window.scrollTo(0,0)}
@@ -1029,9 +1278,10 @@ function revealAnimatedPack(c,before){
   }
 }
 async function openPack(pack){
-  if(busy||mutating||!connected||data.tokens<1||!pool(pack).length)return;
+  if(busy||mutating||!connected||(!data.tokens&&!rescuing(pack))||!pool(pack).length)return;
   busy=true;opening=pack;mutationControls();
-  const result=await sharedAction('open',{pack});
+  const result=rescuing(pack)?await sharedAction('rescue',{pack,eventId:data.runaway.key}):await sharedAction('open',{pack});
+  returnedPull=!!result?.pull?.returned;
   opening=null;
   const c=result?.pull&&packCards(pack).find(x=>x.id===result.pull.cardId);
   if(!c){busy=false;mutationControls();queueMicrotask(maybeOpenReward);return}
