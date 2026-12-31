@@ -7,7 +7,19 @@ const baseCards=makeSet(firstSet,0),extraCards=makeSet(secondSet,24);
 const familyRarities=['Common','Uncommon','Rare','Epic','Legendary'];
 const familyWeights={Common:35,Uncommon:30,Rare:20,Epic:12,Legendary:3};
 const familyFresh=()=>({tokens:1,copies:{},legendaryMisses:0,forcedNext:null,expandedUnlocked:false,expandedPurchased:false,expandedMisses:0,expandedForced:null});
-const runners=[26,30,35,47];
+// The same registry drives the API, event picker and pack-specific controls.
+const familyPacks={
+  stuffed:{title:'Stuffed Pack',cards:baseCards,forced:'forcedNext',misses:'legendaryMisses',
+    home:'stuffedHome',open:'open',wrap:'originalWrap',progress:'progressText',bar:'bar',hint:'baseHint',shiny:'shinyProgress',binder:'baseBinderCount'},
+  expanded:{title:'Stuffed Expanded Pack',cards:extraCards,forced:'expandedForced',misses:'expandedMisses',access:'expandedUnlocked',art:'/expanded-v1/',
+    home:'expandedHome',open:'openExpanded',wrap:'expandedWrap',progress:'expandedProgress',bar:'expandedBar',hint:'expandedHint',shiny:'expandedShiny',binder:'expandedBinderCount'}
+};
+const packActive=(s,config)=>!config.access||s[config.access]===true;
+const runnerGroups=(s,cards)=>familyRarities.map(r=>cards.filter(c=>c.rarity===r&&s.copies[c.id]));
+const canRun=(s,cards)=>runnerGroups(s,cards).every(group=>group.length);
+const collected=(s,c)=>s.copies[c.id]||s.runaway?.missing?.[c.id];
+// Preserve any four-card escape that was already in progress on the previous release.
+const oldCast=[26,30,35,47];
 function recallRunners(s){
   if(s.runaway?.missing)Object.assign(s.copies,s.runaway.missing);
   delete s.runaway;
@@ -26,20 +38,28 @@ function familyClean(value,legacy=false){
     if(Number.isInteger(value[misses]))s[misses]=Math.max(0,Math.min(29,value[misses]));
     if(cards.some(c=>c.id===value[forced]&&familyCopies(s,c)<3))s[forced]=value[forced];
   }
-  restore(baseCards,'legendaryMisses','forcedNext');
-  // Old saves used expandedUnlocked exclusively for a paid unlock.
   s.expandedPurchased=!legacy && (typeof value.expandedPurchased==='boolean'?value.expandedPurchased:s.expandedUnlocked);
-  if(!legacy)restore(extraCards,'expandedMisses','expandedForced');
-  const event=value.runaway;
-  if(!legacy&&s.expandedUnlocked&&typeof event?.key==='string'){
-    if(event.phase==='armed'&&runners.every(id=>s.copies[id]))s.runaway={phase:'armed',key:event.key};
+  for(const [pack,config] of Object.entries(familyPacks)){
+    if(legacy&&pack!=='stuffed')continue;
+    if(config.access)s[config.access]=value[config.access]===true;
+    restore(config.cards,config.misses,config.forced);
+  }
+  const event=value.runaway,pack=event?.pack??'expanded';
+  if(!legacy&&typeof event?.key==='string'&&Object.hasOwn(familyPacks,pack)){
+    const config=familyPacks[pack],key=event.key;
+    if(event.phase==='armed'&&packActive(s,config)&&canRun(s,config.cards))s.runaway={phase:'armed',key,pack};
     if(event.phase==='away'){
+      const ids=Array.isArray(event.ids)?event.ids:oldCast;
+      const cast=config.cards.filter(c=>ids.includes(c.id)).sort((a,b)=>familyRarities.indexOf(a.rarity)-familyRarities.indexOf(b.rarity));
       const missing={};
-      for(const id of runners){
+      for(const {id} of cast){
         const count=event.missing?.[id];
         if(!s.copies[id]&&Number.isInteger(count)&&count>=1&&count<=3)missing[id]=count;
       }
-      if(Object.keys(missing).length)s.runaway={phase:'away',key:event.key,missing};
+      if(Object.keys(missing).length){
+        s.runaway={phase:'away',key,pack,ids:cast.map(c=>c.id),missing};
+        if(!packActive(s,config))recallRunners(s);
+      }
     }
   }
   return s;
@@ -57,37 +77,39 @@ function familyPick(s,catalog,queued,misses,random=familyRandom){
 function familyApply(s,action,initialized,random=familyRandom){
   let pull=null;
   const pack=action.pack===undefined?'stuffed':action.pack;
-  if(pack!=='stuffed'&&pack!=='expanded')return {error:'Unknown pack.',status:400};
-  const expanded=pack==='expanded';
-  if(expanded&&action.action==='open'&&!s.expandedUnlocked)return {error:'Unlock Stuffed Expanded first.',status:409};
-  const cards=expanded?extraCards:baseCards;
-  const forced=expanded?'expandedForced':'forcedNext',misses=expanded?'expandedMisses':'legendaryMisses';
+  if(typeof pack!=='string'||!Object.hasOwn(familyPacks,pack))return {error:'Unknown pack.',status:400};
+  const config=familyPacks[pack],{cards,forced,misses}=config;
+  const expanded=pack==='expanded',active=packActive(s,config);
+  const event=s.runaway?.pack===pack?s.runaway:null;
+  if(action.action==='open'&&!active)return {error:'Unlock '+config.title+' first.',status:409};
   switch(action.action){
     case 'armRunaway':{
-      if(!expanded||!s.expandedUnlocked||s.runaway||!runners.every(id=>s.copies[id]))return {error:'Activate Stuffed Expanded and collect all four runners before scheduling.',status:409};
-      s.runaway={phase:'armed',key:action.id};
+      if(s.runaway)return {error:'Another event is already scheduled or running.',status:409};
+      if(!active||!canRun(s,cards))return {error:'Activate the pack and collect at least one card of every rarity first.',status:409};
+      s.runaway={phase:'armed',key:action.id,pack};
       break;
     }
     case 'startRunaway':{
-      if(!expanded||!s.expandedUnlocked||s.runaway?.phase!=='armed'||s.runaway.key!==action.eventId)return {unchanged:true};
+      if(!active||event?.phase!=='armed'||event.key!==action.eventId||!canRun(s,cards))return {unchanged:true};
+      // Pick once at launch, with equal weight per owned card regardless of copies.
+      const ids=runnerGroups(s,cards).map(group=>group[Math.floor(random()*group.length)].id);
       const missing={};
-      for(const id of runners){missing[id]=s.copies[id];delete s.copies[id]}
-      s.runaway={key:action.eventId,phase:'away',missing};
+      for(const id of ids){missing[id]=s.copies[id];delete s.copies[id]}
+      s.runaway={key:event.key,phase:'away',pack,ids,missing};
       pull={escaped:true};
       break;
     }
     case 'revertRunaway':{
-      if(!expanded||!s.runaway||s.runaway.key!==action.eventId)return {unchanged:true};
+      if(!event||event.key!==action.eventId)return {unchanged:true};
       recallRunners(s);
       break;
     }
     case 'rescue':{
-      const event=s.runaway;
-      if(!expanded||!s.expandedUnlocked||event?.phase!=='away'||event.key!==action.eventId)
+      if(!active||event?.phase!=='away'||event.key!==action.eventId)
         return {error:'The rescue has already ended or changed.',status:409};
-      const lost=runners.filter(id=>event.missing[id]);
-      const cardId=lost.includes(s.expandedForced)?s.expandedForced:lost[Math.floor(random()*lost.length)];
-      if(s.expandedForced===cardId)s.expandedForced=null;
+      const lost=event.ids.filter(id=>event.missing[id]);
+      const cardId=lost.includes(s[forced])?s[forced]:lost[Math.floor(random()*lost.length)];
+      if(s[forced]===cardId)s[forced]=null;
       const count=event.missing[cardId];
       s.copies[cardId]=count;
       delete event.missing[cardId];
@@ -98,13 +120,13 @@ function familyApply(s,action,initialized,random=familyRandom){
 
     case 'setExpandedAccess':{
       if(!expanded||typeof action.active!=='boolean')return {error:'Invalid Expanded access setting.',status:400};
-      if(!action.active)recallRunners(s);
+      if(event&&!action.active)recallRunners(s);
       s.expandedUnlocked=action.active;
       break;
     }
     case 'unlockExpanded':{
       if(s.expandedUnlocked||s.expandedPurchased)return {error:'Stuffed Expanded is already unlocked.',status:409};
-      if(!baseCards.every(c=>familyCopies(s,c)>0))return {error:'Collect all 24 Stuffed Pack cards first.',status:409};
+      if(!baseCards.every(c=>collected(s,c)))return {error:'Collect all 24 Stuffed Pack cards first.',status:409};
       if(s.tokens<unlockPrice)return {error:'You need 20 tokens to unlock Stuffed Expanded.',status:409};
       s.tokens-=unlockPrice;
       s.expandedPurchased=true;
@@ -120,25 +142,25 @@ function familyApply(s,action,initialized,random=familyRandom){
       const count=familyCopies(s,c);
       if(count!==action.expectedCopies)return {error:'That card changed on another device. Select it again to remove copies.',status:409};
       if(action.mode==='all'||count===1)delete s.copies[c.id];else s.copies[c.id]=count-1;
-      if(expanded&&s.runaway?.phase==='armed'&&runners.includes(c.id)&&!s.copies[c.id])delete s.runaway;
+      if(event?.phase==='armed'&&!canRun(s,cards))delete s.runaway;
       break
     }
 
     case 'reset':
-      if(expanded)delete s.runaway;
+      if(event)delete s.runaway;
       for(const c of cards)delete s.copies[c.id];
       s[misses]=0;s[forced]=null;break;
     case 'unlockAll':
-      if(expanded&&s.runaway?.phase==='away')recallRunners(s);
+      if(event?.phase==='away')recallRunners(s);
       for(const c of cards)if(!familyCopies(s,c))s.copies[c.id]=1;
       break;
     case 'force':
-      if(expanded&&s.runaway?.missing&&!s.runaway.missing[action.cardId])return {error:'Choose a missing runner during the rescue.',status:409};
+      if(event?.missing&&!event.missing[action.cardId])return {error:'Choose a missing runner during the rescue.',status:409};
       if(!cards.some(c=>c.id===action.cardId&&familyCopies(s,c)<3))return {error:'That card is no longer available.',status:409};
       s[forced]=action.cardId;break;
     case 'clear':s[forced]=null;break;
     case 'open':{
-      if(expanded&&s.runaway?.missing)return {error:'A rescue is active. Open a free rescue pack instead.',status:409};
+      if(event?.missing)return {error:'A rescue is active. Open a free rescue pack instead.',status:409};
       const c=familyPick(s,cards,s[forced],s[misses],random);
       if(!c)return {error:'All cards in this pack are shiny!',status:409};
       if(s.tokens<1)return {error:'No tokens left. The shared balance has changed.',status:409};
@@ -521,13 +543,13 @@ main>section.tab-enter{animation-duration:.16s}
 #runawayBanner{background:radial-gradient(ellipse at top,#633955,transparent 72%),#281e3d;text-align:center;border:1px solid #a66a62;border-radius:24px;margin-bottom:16px;padding:18px 10px 15px}
 #runawayBanner .eyebrow,#runawayBanner p,.away-caption{color:#ffdc90}
 #runawayBanner p{font-size:14px;font-weight:650;margin:6px 0 12px}
-#runnerList{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:auto;max-width:460px}
+#runnerList{display:grid;grid-template-columns:repeat(var(--size,5),minmax(0,1fr));gap:4px;margin:auto;max-width:570px}
 .runner-chip{display:grid;justify-items:center;font-size:clamp(11px,3vw,14px);font-weight:700}
 .runner-chip img{width:clamp(38px,12vw,56px);aspect-ratio:3/4;border-radius:4px;box-shadow:0 4px 15px #0c071fa8;margin-bottom:5px}
 .runner-chip.absent img{filter:grayscale(.85) brightness(.8);outline:1px dashed #ffda81;outline-offset:2px}
 .runner-chip small{font-weight:700;color:#ffda81}
 .runner-chip.home small{color:#97ffd2}
-#expandedBar.rescue-bar{background:repeating-linear-gradient(120deg,#ffc358 0 9px,#ff995c 9px 18px)}
+.progress i.rescue-bar{background:repeating-linear-gradient(120deg,#ffc358 0 9px,#ff995c 9px 18px)}
 .card.locked.away-slot{border:1px dashed #ffc982;position:relative;color:#ffddac}
 .away-slot img{position:absolute;inset:0;width:100%;height:100%;filter:grayscale(1) brightness(.32);opacity:.8}
 .away-slot strong{position:relative;font-size:clamp(12px,3vw,17px);text-shadow:0 1px 7px #000}
@@ -535,10 +557,10 @@ main>section.tab-enter{animation-duration:.16s}
 @keyframes escapeIn{0%,36%{opacity:0}100%{opacity:1}}
 .escape-view .escape-stage{width:100%;display:grid;justify-items:center;gap:clamp(16px,6dvh,66px);isolation:isolate}
 .escape-stage .escape-title h2{font-size:clamp(25px,5vw,46px);margin:5px 0;letter-spacing:-1px;line-height:1.15}
-.runner-lineup{display:grid;width:min(94vw,1050px,165dvh);grid-template-columns:repeat(4,1fr);gap:4vw}
+.runner-lineup{display:grid;width:min(91vw,1100px,182dvh);grid-template-columns:repeat(5,minmax(0,1fr));gap:3vw}
 .runner-slot{position:relative;min-width:0;text-align:center}
 .runner-slot strong{display:block;color:var(--glow);font-size:clamp(12px,2.6vw,17px);margin-top:22px}
-.runner-base{position:absolute;bottom:41px;left:-7%;width:114%;height:10%;background:linear-gradient(#1a1232,#493568);border-radius:50%;border:2px solid var(--glow);box-shadow:0 5px #211534,0 0 18px var(--glow),inset 0 -3px 9px var(--glow);opacity:.8;animation:emptyBase .4s calc(var(--wait) + 1.1s) both}
+.runner-base{position:absolute;top:100%;transform:translateY(-34%);left:-7%;width:114%;height:10%;background:linear-gradient(#1a1232,#493568);border-radius:50%;border:2px solid var(--glow);box-shadow:0 5px #211534,0 0 18px var(--glow),inset 0 -3px 9px var(--glow);opacity:.8;animation:emptyBase .4s calc(var(--wait) + 1.1s) both}
 @keyframes emptyBase{to{opacity:.26;box-shadow:0 4px #211534}}
 .runner-slot .card.full-art{width:100%;animation:runnerLook .45s calc(var(--wait) - .35s) both}
 .runner-track{animation:dashAway 1.85s calc(var(--wait) + 1s) cubic-bezier(.54,0,.8,.44) both}
@@ -557,12 +579,18 @@ main>section.tab-enter{animation-duration:.16s}
 .escape-caption{font-size:clamp(15px,3.6vw,21px);font-weight:800;color:#ffdf99}
 #skipEscape{font-size:14px;min-width:94px;min-height:44px;border:1px solid #ffffff44;background:#221c37}
 @media(max-width:680px) and (orientation:portrait){
- .runner-lineup{width:min(76vw,48dvh);grid-template-columns:1fr 1fr;gap:5dvh 10vw}
+ .runner-lineup{width:min(90vw,62dvh);grid-template-columns:repeat(6,minmax(0,1fr));gap:6dvh 5vw}
+ .runner-slot{grid-column:span 2}
+ .runner-slot:nth-child(4){grid-column:2/span 2}
+ .runner-slot:nth-child(5){grid-column:4/span 2}
  .runner-slot:nth-child(odd){--dir:-1}
  .runner-slot:nth-child(even){--dir:1}
  .escape-view .escape-stage{gap:3dvh}
  .runner-slot strong{margin-top:17px}
- .runner-base{bottom:30px}
+ .runner-lineup .runner-slot:nth-child(2){--dir:1}
+ .runner-lineup .runner-slot:nth-child(3){--dir:1}
+ .runner-lineup .runner-slot:nth-child(4){--dir:-1}
+ .runner-lineup .runner-slot:nth-child(5){--dir:1}
 }
 @media(max-height:500px){
  .runner-lineup{width:min(85vw,116dvh)}
@@ -579,12 +607,57 @@ main>section.tab-enter{animation-duration:.16s}
 .runner-shoe{animation:runnerFeet .32s calc(var(--wait) + .81s) linear infinite both}
 .runner-shoe.right{animation-delay:calc(var(--wait) + .97s)}
 @keyframes runnerFeet{0%,100%{transform:translate(0,-110%)}30%{transform:translate(-42%,0) rotate(-20deg)}65%{transform:translate(42%,0) rotate(20deg)}}
-#runawayBanner:not([hidden])+.hero .foil-wrap{height:clamp(218px,38vh,330px)}
-#runawayBanner:not([hidden])+.hero .foil-pack{width:clamp(133px,24vh,205px)}
+.rescue-home .hero .foil-wrap{height:clamp(218px,38vh,330px)}
+.rescue-home .hero .foil-pack{width:clamp(133px,24vh,205px)}
 @media(prefers-reduced-motion:reduce){.runner-slot strong{animation:none}}
 
+#packs:has(.rescue-home){display:flex;flex-direction:column}
+#runawayBanner{order:-2;outline:none}
+.rescue-home{order:-1;margin-bottom:22px}
+#runawayAdmin label{display:block;font-weight:700;font-size:14px;margin-bottom:5px}
+#eventPack{width:100%;font-weight:700;padding:10px 14px}
+#rarityCheck{display:flex;gap:6px;flex-wrap:wrap;margin:11px 0 18px;font-size:12px;font-weight:750}
+#rarityCheck span{padding:4px 8px;border-radius:9px;background:#151126;color:#c6c5da}
+#rarityCheck .uncommon{color:#75eaa3}
+#rarityCheck .rare{color:#81c5ff}
+#rarityCheck .epic{color:#d3a1ff}
+#rarityCheck .legendary{color:#ffda77}
+#rarityCheck .waiting{border:1px dashed #726883;opacity:.8}
+.runner-chip span{line-height:1.18;overflow-wrap:anywhere;max-width:100%}
+.runner-chip{grid-template-rows:auto 1fr auto;align-items:start}
+.runner-chip small{margin-top:4px}
+.runner-slot strong{display:block;position:absolute;top:100%;left:50%;width:130%;margin-left:-65%;font-size:clamp(10px,2.85vw,16px)}
+.escape-view .escape-stage{row-gap:clamp(22px,6dvh,62px)}
+.escape-stage .escape-caption{margin-top:20px}
+@media(max-width:680px) and (orientation:portrait){
+  .escape-view .escape-stage{row-gap:4.2dvh}
+  .runner-lineup{gap:clamp(48px,7.5dvh,95px) 4vw}
+  .runner-slot strong{margin-top:12px}
+}
+@media(max-height:500px){
+  .escape-view .escape-stage{row-gap:2dvh}
+  .runner-slot strong{margin-top:8px;font-size:11px}
+  .escape-caption{font-size:14px}
+}
+@media(max-width:360px){.runner-chip{font-size:10px}#runawayBanner{padding-inline:5px}}
+@media(max-width:560px){
+  #rarityCheck{gap:4px;font-size:11px}
+  #rarityCheck span{padding:4px 6px}
+  .rescue-home .hero{padding:18px 10px 22px}
+  .rescue-home .hero h1{font-size:clamp(24px,6vw,30px);line-height:1.2;margin:6px auto 10px}
+  .rescue-home .hero > p{display:none}
+  .rescue-home .hero .foil-wrap{height:clamp(192px,33dvh,298px)}
+  .rescue-home .hero .foil-pack{width:clamp(118px,20dvh,184px)}
+}
+
 </style></head><body><header><div class="logo">CHAOS<span>CARDS</span> ⚡</div><div class="profile"><button type="button" id="rewardGift" aria-label="Pack reward"><span class="gift-symbol" aria-hidden="true"><span class="gift-bow"></span></span></button><button type="button" class="pill" id="balance">✦ 0</button><div id="syncStatus" class="sync-status" role="status" hidden></div></div><nav class="nav" aria-label="Navigation"><button class="active" data-tab="packs"><span>🎁</span>Packs</button><button data-tab="collection"><span>▤</span>Collection</button></nav></header>
-<main><section id="packs"><div id="expandedOffer" class="offer" hidden>
+<main><section id="packs">
+  <div id="runawayBanner" hidden tabindex="-1">
+    <div class="eyebrow" id="rescueTitle"></div>
+    <h2>Uh-oh! Your guys ran away!</h2>
+    <p id="runnerProgress" role="status"></p>
+    <div id="runnerList"></div>
+  </div><div id="expandedOffer" class="offer" hidden>
   <div class="offer-copy">
     <div class="eyebrow">SERIES 02</div>
     <h2>Stuffed Expanded Pack</h2>
@@ -600,12 +673,8 @@ main>section.tab-enter{animation-duration:.16s}
   </div>
 </div>
 <div id="expandedHome" hidden>
-  <div id="runawayBanner" hidden>
-    <div class="eyebrow">STUFFED EXPANDED &nbsp; / &nbsp; RESCUE</div>
-    <h2>Uh-oh! Your guys ran away!</h2>
-    <p id="runnerProgress" role="status"></p>
-    <div id="runnerList"></div>
-  </div>
+
+
   <div class="hero expanded">
     <div class="eyebrow">SERIES 02</div>
     <h1 tabindex="-1" id="expandedHeading">Stuffed Expanded Pack</h1>
@@ -619,7 +688,7 @@ main>section.tab-enter{animation-duration:.16s}
     <p class="binder-summary" id="expandedShiny"></p>
   </div>
 </div>
-<div class="hero"><div class="eyebrow">SERIES 01 • THE FIRST EDITION</div><h1>Stuffed Pack</h1><p>24 characters. One very chaotic collection.</p><div id="originalWrap"><div class="packwrap foil-wrap"><div class="halo"></div><div class="foil-pack" role="img" aria-label="Stuffed Pack with Snuggie, Bun Buns and Snuffles"><div class="foil-body"></div><div class="foil-top"></div><div class="foil-tear-line" aria-hidden="true"></div></div></div></div><button class="primary" id="open">Open pack · 1 token</button><div class="note" id="baseHint"></div></div><div class="panel"><div class="row"><h2 id="originalProgressTitle">Your collection</h2><strong id="progressText">0 / 24</strong></div><div class="progress"><i id="bar" style="width:0%"></i></div><p class="binder-summary" id="shinyProgress">0 / 24 shiny cards</p></div></section><section id="collection" class="hidden"><div class="panel"><div class="packChoices" id="binderChoices" role="group" aria-label="Choose a pack" hidden>
+<div id="stuffedHome"><div class="hero"><div class="eyebrow">SERIES 01 • THE FIRST EDITION</div><h1>Stuffed Pack</h1><p>24 characters. One very chaotic collection.</p><div id="originalWrap"><div class="packwrap foil-wrap"><div class="halo"></div><div class="foil-pack" role="img" aria-label="Stuffed Pack with Snuggie, Bun Buns and Snuffles"><div class="foil-body"></div><div class="foil-top"></div><div class="foil-tear-line" aria-hidden="true"></div></div></div></div><button class="primary" id="open">Open pack · 1 token</button><div class="note" id="baseHint"></div></div><div class="panel"><div class="row"><h2 id="originalProgressTitle">Your collection</h2><strong id="progressText">0 / 24</strong></div><div class="progress"><i id="bar" style="width:0%"></i></div><p class="binder-summary" id="shinyProgress">0 / 24 shiny cards</p></div></div></section><section id="collection" class="hidden"><div class="panel"><div class="packChoices" id="binderChoices" role="group" aria-label="Choose a pack" hidden>
 <button data-binder="expanded" aria-pressed="false">Stuffed Expanded<small id="expandedBinderCount"></small></button>
 <button data-binder="stuffed" aria-pressed="true">Stuffed Pack<small id="baseBinderCount"></small></button>
 </div><div class="row"><h2 id="binderTitle">Card binder</h2><strong id="count"></strong></div><p id="binderInfo" class="muted">Series 01 • Three copies automatically make a card shiny.</p><div id="artStatus" class="art-status" role="status"></div><div id="cards" class="grid"></div></div></section><section id="grownup" class="hidden">
@@ -640,9 +709,12 @@ main>section.tab-enter{animation-duration:.16s}
     <div id="toast" class="toast" role="status"></div>
   </div>
   <div class="panel" id="runawayAdmin">
-    <div class="eyebrow">STUFFED EXPANDED</div>
+    <div class="eyebrow">NEXT OPEN EVENT</div>
     <h2>Runaway Stuffies</h2>
-    <p>Little Lion, Beary, Ronnie and Jellybean hop out of the binder. Four free pack openings bring them back, one at a time.</p>
+    <p>One random card of each rarity runs away. Five free rescues bring them all home.</p>
+    <label for="eventPack">Event pack</label>
+    <select id="eventPack"></select>
+    <div id="rarityCheck"></div>
     <div class="actions">
       <button type="button" id="armRunaway" class="primary" disabled>Trigger on next open</button>
       <button type="button" id="previewRunaway">Preview</button>
@@ -690,7 +762,8 @@ main>section.tab-enter{animation-duration:.16s}
 <div id="overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Card reveal"><div class="stage" id="stage"></div></div>
 <script>
 
-const catalog=[["Mr. Grinches","Uncommon"],["Sea Monster","Uncommon"],["Froggy","Uncommon"],["Snuggie","Epic"],["Cookies","Common"],["Big Smoothies","Common"],["Snuffles","Legendary"],["Maui","Rare"],["Monkey","Rare"],["Dinka","Rare"],["Big Rocket","Common"],["Mothica","Epic"],["Big Brownie","Epic"],["Ducky","Uncommon"],["Quacksly Backsly","Epic"],["Felicia","Epic"],["Bingo the Flamingo","Epic"],["Dairy Fairy","Epic"],["Guy","Common"],["Bun Buns","Rare"],["Pink Bunny","Common"],["Avocado","Rare"],["Mama Mary","Epic"],["Peach Punch","Uncommon"]].map((c,i)=>({id:i+1,name:c[0],rarity:c[1]}));
+const packsById=${JSON.stringify(familyPacks).replaceAll('<','\\u003c')};
+const catalog=packsById.stuffed.cards;
 const binderOrder=[11,5,21,6,19,3,14,2,24,1,8,9,10,20,22,4,12,13,15,16,17,18,23,7];
 const rarityOrder=['Common','Uncommon','Rare','Epic','Legendary'];
 const weights={Common:35,Uncommon:30,Rare:20,Epic:12,Legendary:3};
@@ -699,74 +772,96 @@ const fresh=()=>({tokens:1,copies:{},legendaryMisses:0,forcedNext:null});let dat
 const validTokens=x=>x&&Number.isInteger(x.tokens)&&x.tokens>=0;
 try{const d=JSON.parse(localStorage.getItem(key));if(validTokens(d)&&d.copies&&typeof d.copies==='object'&&!Array.isArray(d.copies)){data.tokens=d.tokens;data.legendaryMisses=Number.isInteger(d.legendaryMisses)?Math.max(0,Math.min(29,d.legendaryMisses)):0;for(const c of catalog){const n=d.copies[c.id];if(Number.isInteger(n)&&n>0)data.copies[c.id]=Math.min(3,n)}if(Number.isInteger(d.forcedNext)&&catalog.some(c=>c.id===d.forcedNext&&(data.copies[c.id]||0)<3))data.forcedNext=d.forcedNext}else{const old=JSON.parse(localStorage.getItem('chaos-cards-stuffed-v2'));if(validTokens(old)&&Array.isArray(old.owned)){data.tokens=old.tokens;for(const id of new Set(old.owned))if(catalog.some(c=>c.id===id))data.copies[id]=1}else{const legacy=JSON.parse(localStorage.getItem('chaos-cards-demo-v1'));if(validTokens(legacy))data.tokens=legacy.tokens;else if(Array.isArray(legacy)&&legacy.every(validTokens))data.tokens=legacy.reduce((n,x)=>n+x.tokens,0)}}}catch{}
 const copies=c=>data.copies[c.id]||0;
-const expandedCatalog=[["Heart Pillow","Common"],["Little Lion","Common"],["Sprinkles","Common"],["Little Rocket","Common"],["Little Smoothies","Common"],["Beary","Uncommon"],["Puppy (Sitting)","Uncommon"],["Big Lion","Uncommon"],["Bitty Baby 1","Uncommon"],["Bitty Baby 2","Uncommon"],["Ronnie","Rare"],["Froggy (Friends)","Rare"],["Froggy (Forever)","Rare"],["Zebra","Rare"],["Garfield","Rare"],["Pink Cow","Rare"],["Puppy (Lying Down)","Rare"],["Ears","Epic"],["Guardian Angel Bear","Epic"],["Ice Cream","Epic"],["Platifast","Epic"],["Cinnamon","Epic"],["Jellybean","Epic"],["Pink Baby","Legendary"]].map(([name,rarity],i)=>({id:i+25,name,rarity}));
+const expandedCatalog=packsById.expanded.cards;
 const originalOrder=binderOrder.map(id=>catalog.find(c=>c.id===id));
-const titles={stuffed:'Stuffed Pack',expanded:'Stuffed Expanded Pack'};
+const titles=Object.fromEntries(Object.entries(packsById).map(([id,p])=>[id,p.title]));
 const price=20;
 const coverUrl='/expanded-v1/cover.webp';
 let binderPack='stuffed',demoPack='stuffed',unlocking=false,opening=null;
-const packCards=pack=>pack==='expanded'?expandedCatalog:originalOrder;
-const runawayCards=expandedCatalog.filter(c=>[26,30,35,47].includes(c.id));
-const missingCards=()=>runawayCards.filter(c=>data.runaway?.missing?.[c.id]);
-const rescuing=pack=>pack==='expanded'&&!!data.runaway?.missing;
+const packCards=pack=>pack==='stuffed'?originalOrder:packsById[pack].cards;
+const packAvailable=pack=>!packsById[pack].access||!!data[packsById[pack].access];
+const eventPack=()=>data.runaway?.pack||(data.runaway?'expanded':$('eventPack').value);
+const runnerCards=()=>{
+  const e=data.runaway;
+  if(!e?.missing)return [];
+  const cards=packCards(eventPack());
+  return (e.ids||Object.keys(e.missing).map(Number)).map(id=>cards.find(c=>c.id===id)).filter(Boolean);
+};
+const missingCards=()=>runnerCards().filter(c=>data.runaway.missing[c.id]);
+const rescuing=pack=>!!data.runaway?.missing&&pack===eventPack();
+const runnerImage=c=>artwork[c.id]?'<img src="'+artwork[c.id]+'" alt="">':'';
+const eventGroups=pack=>rarityOrder.map(r=>packCards(pack).filter(c=>c.rarity===r&&copies(c)));
 let launchPending=true,escapeScene=null,returnedPull=false;
+$('eventPack').innerHTML=Object.entries(titles).map(([id,title])=>'<option value="'+id+'">'+title+'</option>').join('');
+$('eventPack').value='stuffed';
+$('eventPack').onchange=()=>{updateRunaway()};
 function updateRunaway(){
-  const event=data.runaway,lost=missingCards(),n=lost.length;
-  const needed=runawayCards.filter(c=>!copies(c)).map(c=>c.name);
+  const event=data.runaway,pack=eventPack(),lost=missingCards(),n=lost.length,cast=runnerCards();
+  const groups=eventGroups(pack),need=rarityOrder.filter((r,i)=>!groups[i].length);
+  $('eventPack').value=pack;
+  $('eventPack').disabled=!!event||busy||mutating;
+  $('rarityCheck').innerHTML=rarityOrder.map((r,i)=>{
+    const ok=n?!lost.some(c=>c.rarity===r):!!groups[i].length;
+    return '<span class="'+r.toLowerCase()+' '+(ok?'ready':'waiting')+'">'+(ok?'✓ ':'')+r+'</span>';
+  }).join('');
   $('eventStatus').textContent=event?.phase==='armed'?'Scheduled for the next device that opens or resumes the app.':
-    n?(4-n)+' of 4 home. Revert brings the others back with all their copies.':
-    !data.expandedUnlocked?'Activate Stuffed Expanded to schedule this event.':
-    needed.length?'Collect these cards first — '+needed.join(', ')+'.':
-    'Ready to schedule. Preview plays only here and keeps every card in place.';
-  $('armRunaway').disabled=!connected||mutating||busy||!!event||!data.expandedUnlocked||!!needed.length;
+    n?(cast.length-n)+' of '+cast.length+' home. Revert brings the others back with all their copies.':
+    !packAvailable(pack)?'Activate '+titles[pack]+' to schedule this event.':
+    need.length?'Collect at least one card in each missing rarity — '+need.join(', ')+'.':
+    'Ready! The five cards are chosen on launch. Preview leaves your collection unchanged.';
+  $('armRunaway').disabled=!connected||mutating||busy||!!event||!packAvailable(pack)||!!need.length;
   $('revertRunaway').disabled=!connected||mutating||busy||!event;
-  $('previewRunaway').disabled=busy||mutating;
+  $('previewRunaway').disabled=busy||mutating||(!packsById[pack].art&&!artworkLoaded);
   $('revertRunaway').textContent=event?.phase==='armed'?'Cancel event':'Revert event';
   $('runawayBanner').hidden=!n;
-  $('expandedBar').classList.toggle('rescue-bar',!!n);
   if(!n)return;
-  const summary=n+' away · '+(4-n)+' of 4 back home';
-  $('runnerProgress').textContent=summary;
-  $('expandedShiny').textContent=stats('expanded').shiny+' / 24 shiny cards · '+n+' ran away';
-  $('expandedHint').textContent='Each free pack brings one friend home with all their copies.';
-  $('expandedBinderCount').textContent=stats('expanded').n+' / 24 · '+n+' away';
-  if($('runnerList').dataset.summary===lost.map(c=>c.id).join(','))return;
-  $('runnerList').dataset.summary=lost.map(c=>c.id).join(',');
-  $('runnerList').innerHTML=runawayCards.map(c=>'<div class="runner-chip '+(lost.includes(c)?'absent':'home')+'"><img src="'+artwork[c.id]+'" alt=""><span>'+c.name+'</span><small>'+(lost.includes(c)?'Away':'✓ Home')+'</small></div>').join('');
+  $('rescueTitle').textContent=titles[pack].toUpperCase()+'  /  RESCUE';
+  $('runnerProgress').textContent=n+' away · '+(cast.length-n)+' of '+cast.length+' back home';
+  const signature=[event.key,cast.map(c=>c.id),lost.map(c=>c.id),!!artwork[1]].join(':');
+  if($('runnerList').dataset.summary===signature)return;
+  $('runnerList').dataset.summary=signature;
+  $('runnerList').style.setProperty('--size',cast.length);
+  $('runnerList').innerHTML=cast.map(c=>'<div class="runner-chip '+(lost.includes(c)?'absent':'home')+'">'+runnerImage(c)+'<span>'+c.name+'</span><small>'+(lost.includes(c)?'Away':'✓ Home')+'</small></div>').join('');
 }
-function playRunaway(preview){
+function previewCast(pack){
+  return eventGroups(pack).map((owned,i)=>{
+    const group=owned.length?owned:packCards(pack).filter(c=>c.rarity===rarityOrder[i]);
+    return group[Math.floor(Math.random()*group.length)];
+  }).filter(Boolean);
+}
+function playRunaway(preview,pack,cards){
   const previous=binderPack;
   escapeScene={preview,previous,key:data.runaway?.key};
   busy=true;
-  binderPack='expanded';tab('collection');renderBinder();window.scrollTo(0,0);
-  const cast=runawayCards.map((c,i)=>{
+  binderPack=pack;tab('collection');renderBinder();window.scrollTo(0,0);
+  const cast=cards.map((c,i)=>{
     const count=data.runaway?.missing?.[c.id]||copies(c)||1;
-    return '<div class="runner-slot" style="--wait:'+[1.22,1.55,1.76,1.36][i]+'s;--glow:'+['#ddd3ff','#83ffc5','#75ceff','#c98cff'][i]+'">'+
+    return '<div class="runner-slot" style="--wait:'+[1.16,1.55,1.87,1.49,1.24][i]+'s;--glow:'+['#ddd3ff','#83ffc5','#75ceff','#c98cff','#ffce56'][i]+'">'+
       '<div class="runner-base"></div><div class="runner-track"><div class="runner-hop"><div class="runner-stride">'+
       '<i class="runner-shoe"></i><i class="runner-shoe right"></i><i class="runner-streak"></i>'+card(c,count)+'</div></div></div>'+
-      '<strong>'+c.name+'</strong></div>';
+      '<strong>'+c.rarity+'</strong></div>';
   }).join('');
   overlay.classList.add('escape-view');
-  show('<div class="escape-title"><div class="eyebrow">'+(preview?'PREVIEW · ':'')+'COLLECTION &nbsp; / &nbsp; SERIES 02</div><h2>Stuffed Expanded</h2></div>'+
+  show('<div class="escape-title"><div class="eyebrow">'+(preview?'PREVIEW · ':'')+'COLLECTION</div><h2>'+titles[pack]+'</h2></div>'+
     '<div class="runner-lineup">'+cast+'</div><div class="escape-caption" role="status">Wait… did those cards just move?</div><button id="skipEscape" type="button">'+(preview?'End preview':'Skip')+'</button>');
-  overlay.setAttribute('aria-label','Little Lion, Beary, Ronnie and Jellybean run away');
+  overlay.setAttribute('aria-label',cards.map(c=>c.name).join(', ')+' run away');
   stage.classList.add('escape-stage');
   const slow=reducedMotion();
   revealAfter(slow?500:2370,()=>{stage.querySelector('.escape-caption').textContent='Hey! Come back!'});
-  revealAfter(slow?1700:4900,close);
+  revealAfter(slow?1700:5050,close);
   $('skipEscape').onclick=close;
 }
 async function checkRunawayLaunch(){
   if(!launchPending||document.hidden||!connected||busy||mutating||!overlay.classList.contains('hidden'))return;
+  if(data.runaway?.phase!=='armed'){launchPending=false;return}
+  const eventId=data.runaway.key,pack=eventPack();
+  if(!packsById[pack].art&&!artworkLoaded)return;
   launchPending=false;
-  if(data.runaway?.phase!=='armed')return;
-  const eventId=data.runaway.key;
-  for(const c of runawayCards){const img=new Image();img.src=artwork[c.id]}
   busy=true;
-  const result=await sharedAction('startRunaway',{pack:'expanded',eventId});
+  const result=await sharedAction('startRunaway',{pack,eventId});
   busy=false;
   if(result?.pull?.escaped&&data.runaway?.key===eventId&&data.runaway.missing){
-    playRunaway(false);
+    playRunaway(false,pack,runnerCards());
   }else{
     if(!result)launchPending=true;
     mutationControls();
@@ -775,35 +870,40 @@ async function checkRunawayLaunch(){
 $('armRunaway').onclick=async()=>{
   if($('armRunaway').disabled)return;
   $('toast').textContent='';
-  await sharedAction('armRunaway',{pack:'expanded'});
+  await sharedAction('armRunaway',{pack:eventPack()});
 };
 $('revertRunaway').onclick=async()=>{
   if(!data.runaway||$('revertRunaway').disabled)return;
   const eventId=data.runaway.key;
   $('toast').textContent='';
-  await sharedAction('revertRunaway',{pack:'expanded',eventId});
+  await sharedAction('revertRunaway',{pack:eventPack(),eventId});
 };
-$('previewRunaway').onclick=()=>{if(!busy&&!mutating)playRunaway(true)};
+$('previewRunaway').onclick=()=>{
+  if(busy||mutating)return;
+  const pack=eventPack();
+  playRunaway(true,pack,rescuing(pack)?runnerCards():previewCast(pack));
+};
 
 const eligibleCards=pack=>rescuing(pack)?missingCards():packCards(pack).filter(c=>copies(c)<3);
-const pool=pack=>pack==='expanded'&&!data.expandedUnlocked?[]:eligibleCards(pack);
-const forcedId=()=>demoPack==='expanded'?data.expandedForced:data.forcedNext;
-for(const c of expandedCatalog)artwork[c.id]='/expanded-v1/'+c.id+'.webp';
+const pool=pack=>packAvailable(pack)?eligibleCards(pack):[];
+const forcedId=()=>data[packsById[demoPack].forced];
+for(const p of Object.values(packsById))if(p.art)for(const c of p.cards)artwork[c.id]=p.art+c.id+'.webp';
 function stats(pack){
   const list=packCards(pack);
   return {n:list.filter(c=>copies(c)>0).length,shiny:list.filter(c=>copies(c)===3).length,total:list.length};
 }
 function renderPack(pack){
-  const expanded=pack==='expanded';
-  const {n,shiny,total}=stats(pack);
+  const p=packsById[pack],{n,shiny,total}=stats(pack);
+  const lost=rescuing(pack)?missingCards().length:0;
   const progress=n+' / '+total;
-  $(expanded?'expandedProgress':'progressText').textContent=progress;
-  $(expanded?'expandedBar':'bar').style.width=n/total*100+'%';
-  $(expanded?'expandedShiny':'shinyProgress').textContent=shiny+' / '+total+' shiny cards';
-  $(expanded?'expandedHint':'baseHint').textContent=shiny===total?'Every card is shiny. Pack complete!':
-    n===total?'Keep opening for shiny cards. Three copies make a shiny!':'One card per pack. Collect 3 copies to make a card shiny!';
-  $(expanded?'expandedBinderCount':'baseBinderCount').textContent=progress;
-  return {n,shiny,total}
+  $(p.progress).textContent=progress;
+  $(p.bar).style.width=n/total*100+'%';
+  $(p.bar).classList.toggle('rescue-bar',!!lost);
+  $(p.home).classList.toggle('rescue-home',!!lost);
+  $(p.shiny).textContent=shiny+' / '+total+' shiny cards'+(lost?' · '+lost+' ran away':'');
+  $(p.hint).textContent=lost?'Each free pack brings one friend home with all their copies.':
+    shiny===total?'Every card is shiny. Pack complete!':n===total?'Keep opening for shiny cards. Three copies make a shiny!':'One card per pack. Collect 3 copies to make a card shiny!';
+  $(p.binder).textContent=progress+(lost?' · '+lost+' away':'');
 }
 function renderBinder(){
   const isExtra=binderPack==='expanded',ordered=packCards(binderPack);
@@ -812,7 +912,7 @@ function renderBinder(){
   $('binderTitle').textContent=data.expandedUnlocked?titles[binderPack]:'Card binder';
   $('count').textContent=n+' / '+total;
   $('binderInfo').textContent='Series '+(isExtra?'02':'01')+' • '+shiny+' / '+total+' shiny cards';
-  if(isExtra&&rescuing('expanded'))$('binderInfo').textContent+=' · '+missingCards().length+' away';
+  if(rescuing(binderPack))$('binderInfo').textContent+=' · '+missingCards().length+' away';
   $('artStatus').hidden=isExtra;
   for(const b of document.querySelectorAll('[data-binder]'))b.setAttribute('aria-pressed',String(b.dataset.binder===binderPack));
   const key=binderPack+":"+ordered.map(c=>copies(c)).join("")+":"+Boolean(artwork[1])+":"+missingCards().map(c=>c.id).join(",");
@@ -821,7 +921,7 @@ function renderBinder(){
     const cards=ordered.filter(c=>c.rarity===r);
     return '<div class="rarity-heading '+r.toLowerCase()+'">'+r+' <small>'+cards.filter(c=>copies(c)>0).length+'/'+cards.length+'</small></div>'+cards.map(c=>{
       const number=String(c.id-(isExtra?24:0)).padStart(2,'0');
-      if(isExtra&&data.runaway?.missing?.[c.id])return '<div class="binder-card"><div class="card locked away-slot"><img alt="" src="'+artwork[c.id]+'"><strong>'+c.name+'</strong></div><div class="copy-label away-caption">Ran away!</div></div>';
+      if(rescuing(binderPack)&&data.runaway.missing[c.id])return '<div class="binder-card"><div class="card locked away-slot">'+runnerImage(c)+'<strong>'+c.name+'</strong></div><div class="copy-label away-caption">Ran away!</div></div>';
       return copies(c)>0?'<div class="binder-card"><button data-card="'+c.id+'" aria-label="'+c.name+' — '+c.rarity+' — '+(copies(c)===3?'Shiny':copies(c)+' copies')+'">'+card(c)+'</button>'+label(c)+'</div>':
         '<div class="binder-card"><div class="card locked"><div class="art">?</div><small>#'+number+'</small><span style="font-size:11px">Undiscovered</span></div><div class="copy-label">0 / 3 copies</div></div>'
     }).join('')
@@ -831,13 +931,13 @@ function renderBinder(){
 function render(){
   const balanceLabel='✦ '+data.tokens+' token'+(data.tokens===1?'':'s');
   if($('balance').textContent!==balanceLabel)$('balance').textContent=balanceLabel;
-  const {n,total}=renderPack('stuffed');
+  const n=rewardCount(),total=catalog.length;
   const unlocked=!!data.expandedUnlocked;
   if(!unlocked)binderPack='stuffed';
   $('expandedOffer').hidden=unlocked||!!data.expandedPurchased||n!==total;
   if(!$('expandedOffer').hidden&&!$('previewExpanded').firstElementChild.hasAttribute('src'))$('previewExpanded').firstElementChild.src=coverUrl;
   $('expandedHome').hidden=!unlocked;
-  if(unlocked)renderPack('expanded');
+  for(const pack of Object.keys(packsById))renderPack(pack);
   renderDemo();
   $('originalProgressTitle').textContent=unlocked?'Stuffed Pack':'Your collection';
   renderBinder();renderForce();renderRemoval();mutationControls();renderReward(n,total);
@@ -937,8 +1037,8 @@ function mutationControls(){
   $('queueForce').disabled=blocked||!$('forceCard').value||!eligible.length;
   $('clearForce').disabled=blocked||!eligible.some(c=>c.id===forcedId());
   removeControls();
-  for(const pack of ['stuffed','expanded']){
-    const btn=$(pack==='stuffed'?'open':'openExpanded'),available=pool(pack).length;
+  for(const pack of Object.keys(packsById)){
+    const btn=$(packsById[pack].open),available=pool(pack).length;
     btn.disabled=blocked||busy||(!data.tokens&&!rescuing(pack))||!available;
     btn.textContent=!available?'All cards shiny!':!connected?(firstSync?'Connecting…':'Offline · reconnecting'):
       mutating&&opening===pack?'Opening…':rescuing(pack)?'Open rescue pack · Free':data.tokens?'Open pack · 1 token':'No tokens yet';
@@ -1058,7 +1158,7 @@ $('unlockAll').onclick=async()=>{setRemoveStatus();if(await sharedAction('unlock
 const overlay=$('overlay'),stage=$('stage');let prevFocus;let revealTimers=[];const reducedMotion=()=>window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 let rewardOpened=false,rewardWasComplete=null,rewardPending=false,rewardModalComplete=null;
-function rewardCount(){return catalog.filter(c=>copies(c)>0).length}
+function rewardCount(){return catalog.filter(c=>copies(c)||data.runaway?.missing?.[c.id]).length}
 function rewardComplete(){return rewardCount()===catalog.length}
 function rewardMarkup(complete){
   if(complete)return '<div class="reward-panel reward-won"><h2>Pack completed!</h2><p>You completed the Stuffed Pack and won the prize!</p><button type="button" id="rewardClose" class="reward-close">Close</button></div>';
@@ -1099,7 +1199,7 @@ function close(){
     stage.innerHTML='';
     if(scene.preview)binderPack=scene.previous;
     tab(scene.preview?'grownup':'packs');
-    prevFocus=scene.preview?$('previewRunaway'):$('expandedHeading');
+    prevFocus=scene.preview?$('previewRunaway'):$('runawayBanner');
   }
   cancelReveal();rewardOpened=false;rewardModalComplete=null;overlay.classList.add('hidden');document.querySelector('header').inert=false;document.querySelector('main').inert=false;document.querySelector('nav').inert=false;busy=false;render();if(prevFocus&&!prevFocus.disabled)prevFocus.focus();else document.querySelector('[data-tab="collection"]').focus();void syncNow()}
 document.addEventListener('keydown',e=>{if(!overlay.classList.contains('hidden')&&e.key==='Escape')close()});
@@ -1287,15 +1387,14 @@ async function openPack(pack){
   if(!c){busy=false;mutationControls();queueMicrotask(maybeOpenReward);return}
   binderPack=pack;
   renderBinder();
-  const wrap=$(pack==='stuffed'?'originalWrap':'expandedWrap').firstElementChild.outerHTML;
+  const wrap=$(packsById[pack].wrap).firstElementChild.outerHTML;
   show('<div class="eyebrow">'+titles[pack].toUpperCase()+'</div><h2>Ready to open?</h2>'+wrap+'<button class="primary" id="tear">Tear open!</button><p class="tear-caption">One card per pack.</p>');
   if(pack==='expanded'){
     const preloader=new Image();preloader.src=artwork[c.id];
   }
   $('tear').onclick=()=>revealAnimatedPack(c,result.pull.before);
 }
-$('open').onclick=()=>openPack('stuffed');
-$('openExpanded').onclick=()=>openPack('expanded');
+for(const [id,p] of Object.entries(packsById))$(p.open).onclick=()=>openPack(id);
 $('cards').onclick=e=>{
   const b=e.target.closest('[data-card]');if(!b)return;
   const c=packCards(binderPack).find(x=>x.id===Number(b.dataset.card));
@@ -1303,6 +1402,6 @@ $('cards').onclick=e=>{
   show('<div class="eyebrow">SERIES '+(binderPack==='expanded'?'02':'01')+' • CARD DETAILS</div><div style="max-width:250px;margin:24px auto">'+card(c)+label(c)+'</div><p>'+c.name+' · '+c.rarity+' · '+titles[binderPack]+'</p><p>'+(copies(c)===3?'Shiny complete! This card no longer appears in packs.':(3-copies(c))+' more '+(copies(c)===2?'copy':'copies')+' to unlock shiny.')+'</p><button id="done">Back to binder</button>');
   $('done').onclick=close
 };
-render();loadArtwork();startSharedSync();
+let artworkLoaded=false;render();loadArtwork().finally(()=>{artworkLoaded=true;updateRunaway();void checkRunawayLaunch()});startSharedSync();
 
 </script></body></html>`,{headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"}})}}
